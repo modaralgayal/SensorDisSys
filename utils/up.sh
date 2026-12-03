@@ -3,7 +3,7 @@
 #        utils/up.sh dynamic [--viz]
 #
 # Builds the server image locally and starts the swarm with it. Nothing is pushed to a registry.
-#   preset   starts the connection server and rings * nodes per ring nodes, which join one by one
+#   preset   starts the connection server and rings * nodes per ring nodes, all at once
 #   dynamic  starts only the connection server, add nodes with utils/add-node.sh
 #   --viz    afterwards, follows the node logs into the live plot convergence.html
 #            (Ctrl-C stops the plot, the swarm keeps running)

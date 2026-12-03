@@ -81,8 +81,9 @@ kubectl scale statefulset sensornode --replicas=8
 kubectl rollout status statefulset sensornode
 ```
 
-The pods start in order (`sensornode-0`, then `-1`, and so on). Each node joins the
-connection server once it is listening on port 5000, so `sensornode-N` becomes node N.
+The pods start all at once (`podManagementPolicy: Parallel`). Each node joins the
+connection server once it is listening on port 5000. The server handles the joins one
+after another, in the order they arrive, so the node ids don't follow the pod numbers.
 After every join the server sends all nodes their new peers, and each node closes the
 links it no longer needs and dials the new ones.
 

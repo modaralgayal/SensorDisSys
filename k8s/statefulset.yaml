@@ -17,6 +17,8 @@ metadata:
   name: sensornode
 spec:
   serviceName: sensornode
+  # Start new pods all at once instead of one by one, so several nodes can join at the same time.
+  podManagementPolicy: Parallel
   # The nodes get their peers from the connection server, so this is just the node count.
   # utils/up.sh and utils/add-node.sh scale it.
   replicas: 0
@@ -58,8 +60,7 @@ spec:
               value: info
           ports:
             - containerPort: 5000
-          # Ready only once the node is listening. The ordered rollout then starts
-          # the nodes one by one, so sensornode-N joins as node N.
+          # Ready only once the node is listening.
           readinessProbe:
             tcpSocket:
               port: 5000
