@@ -1,2 +1,7 @@
 build/
 k3d/
+.git/
+.vscode/
+docs/
+utils/
+*.md

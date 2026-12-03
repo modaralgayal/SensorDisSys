@@ -1,8 +1,8 @@
 apiVersion: v1
 kind: Service
-metadata: 
+metadata:
   name: sensornode
-spec: 
+spec:
   clusterIP: None
   selector:
     app: sensornode
@@ -21,24 +21,45 @@ spec:
   selector:
     matchLabels:
       app: sensornode
-  
+
   template:
     metadata:
       labels:
         app: sensornode
-    
+
     spec:
-      terminationGracePeriodSeconds: 2
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
       containers:
-        - name: node 
-          image: sensordissys-server:latest
+        - name: node
+          image: modaralgayal/sensordissys-server:0.2.0
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c"]
           args:
             - |
               ID=${HOSTNAME##*-}
               PEERS=$(grep "^$ID " /config/topology.txt | cut -d' ' -f2-)
-              exec ./build/SensorDisSys 5000 $PEERS
+              exec SensorDisSys 5000 $PEERS
+          env:
+            # Pod name (sensornode-N) identifies the node in every log line.
+            - name: NODE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: LOG_LEVEL
+              value: info
+          ports:
+            - containerPort: 5000
+          # Ready only once the node is listening, so the ordered rollout
+          # brings nodes up in order and peers dial a live socket.
+          readinessProbe:
+            tcpSocket:
+              port: 5000
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: topology
               mountPath: /config

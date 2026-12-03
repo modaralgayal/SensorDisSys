@@ -1,16 +1,25 @@
 services:
-  server: 
-    build: 
+  server:
+    build:
       context: .
       dockerfile: Dockerfile.server
+    image: sensordissys-server:latest
+    command: ["5000"]
+    environment:
+      NODE_ID: server
+      LOG_LEVEL: info
     ports:
       - "5000:5000"
 
-  client: 
-    build: 
+  client:
+    # Same image as the server: every node is a SwarmNode, only the arguments differ.
+    build:
       context: .
-      dockerfile: Dockerfile.client
-
-    entrypoint: ["./build/SensorDisSys","5001", "ws://server:5000"]
+      dockerfile: Dockerfile.server
+    image: sensordissys-server:latest
+    command: ["5001", "ws://server:5000"]
+    environment:
+      NODE_ID: client
+      LOG_LEVEL: info
     depends_on:
       - server

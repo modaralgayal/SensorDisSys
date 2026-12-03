@@ -1,22 +1,18 @@
-cmake_minimum_required(VERSION 3.2)
-project(SensorDisSys VERSION 0.1.1 LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.14)
+project(SensorDisSys VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Get dependencies
 include(FetchContent)
-FetchContent_Declare(
-    glog
-    GIT_REPOSITORY  https://github.com/google/glog.git
-    GIT_TAG         v0.6.0
-)
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-set(WITH_GFLAGS OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(glog)
 
 FetchContent_Declare(
     asio
@@ -40,22 +36,19 @@ FetchContent_Declare(
 set(JSON_BuildTests OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(nlohmann)
 
-add_executable(${PROJECT_NAME} src/main.cpp src/vec_utils.cpp src/vec_utils.h)
+add_executable(${PROJECT_NAME} src/main.cpp src/vec_utils.cpp src/vec_utils.h src/json_log.h)
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
     ASIO_STANDALONE
     _WEBSOCKETPP_CPP11_STL_
 )
 
-target_include_directories(${PROJECT_NAME} PRIVATE 
-    include
+target_include_directories(${PROJECT_NAME} PRIVATE
     ${asio_SOURCE_DIR}/asio/include
     ${websocketpp_SOURCE_DIR}
-    ${PROJECT_NAME} src/vec_utils.h
 )
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
-    glog::glog
     pthread
     nlohmann_json::nlohmann_json
 )
@@ -63,4 +56,3 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 target_compile_options(${PROJECT_NAME} PRIVATE
     -Wall -Wextra -Wpedantic -Wshadow -Wconversion
 )
-

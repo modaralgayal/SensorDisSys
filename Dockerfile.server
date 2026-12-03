@@ -1,17 +1,39 @@
-FROM gcc
+# syntax=docker/dockerfile:1
+
+# ---- build stage: compiler and CMake, discarded after the build ----
+FROM gcc:12-bookworm AS build
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends cmake \
+ && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /usr/src/app
 
-RUN apt-get update && apt-get install -y cmake
-
-# Cache dependencies separately to speedup rebuilds
+# Configure with placeholder sources first. FetchContent downloads the
+# dependencies at configure time, so this layer stays cached until
+# CMakeLists.txt changes, and editing src/ only rebuilds our own code.
 COPY CMakeLists.txt .
-RUN mkdir src && touch src/main.cpp src/vec_utils.cpp src/vec_utils.h \
-    && cmake -B build && cmake --build build --target glog
+RUN mkdir src && touch src/main.cpp src/vec_utils.cpp src/vec_utils.h src/json_log.h \
+ && cmake -B build -DCMAKE_BUILD_TYPE=Release
 
 COPY src ./src
-RUN cmake --build build -j
+RUN cmake --build build --target SensorDisSys -j"$(nproc)"
 
+# ---- runtime stage: just the binary and the C++ runtime library ----
+FROM debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends libstdc++6 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=build /usr/src/app/build/SensorDisSys /usr/local/bin/SensorDisSys
+
+# Run as an unprivileged numeric UID (checked by Kubernetes runAsNonRoot).
+USER 10001
+
+ENV LOG_LEVEL=info
 EXPOSE 5000
 
-ENTRYPOINT [ "./build/SensorDisSys", "5000" ]
+# Usage: SensorDisSys <port> [peer-uri ...]
+ENTRYPOINT ["SensorDisSys"]
+CMD ["5000"]
