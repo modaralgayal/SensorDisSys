@@ -74,6 +74,27 @@ utils/redeploy.sh <rings> <nodes per ring>
 
 ## Logging
 
+### Live view with stern
+
+[stern](https://github.com/stern/stern) tails every sensornode pod at once, colors each pod differently, and keeps following pods that restart. Install it from the releases page or with `brew install stern`.
+
+```
+stern -l app=sensornode              # all nodes, pod name prefix on each line
+stern -l app=sensornode -o raw       # message only, for piping into jq
+stern -l app=sensornode --since 10m  # start from the last 10 minutes
+```
+
+Show only warnings and errors:
+```
+stern -l app=sensornode -o raw | jq -c 'select(.level=="warn" or .level=="error")'
+```
+Run the pyplot: 
+```
+stern -l app=sensornode -o raw | python3 utils/convergence.py --live convergence.html
+```
+
+### Log format
+
 Every log line is one compact JSON object on stderr:
 
 ```
