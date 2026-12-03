@@ -14,8 +14,9 @@ std::vector<std::vector<int>> build_topology(int n, Edge edge) {
     return A;
 }
 
-ConnectionServer::ConnectionServer(int per_ring)
-    : signals(io_loop, SIGINT, SIGTERM), nodes_per_ring(per_ring) {
+ConnectionServer::ConnectionServer(int per_ring, bool loop)
+    : signals(io_loop, SIGINT, SIGTERM), nodes_per_ring(per_ring),
+      ring_loop(loop) {
     server.clear_access_channels(websocketpp::log::alevel::all);
     server.clear_error_channels(websocketpp::log::elevel::all);
     server.init_asio(&io_loop);
@@ -40,8 +41,9 @@ void ConnectionServer::start(uint16_t port) {
 
     server.listen(port);
     server.start_accept();
-    slog::info("listening",
-               {{"port", port}, {"nodes_per_ring", nodes_per_ring}});
+    slog::info("listening", {{"port", port},
+                             {"nodes_per_ring", nodes_per_ring},
+                             {"ring_loop", ring_loop}});
     server.run();
     slog::info("stopped");
 }
@@ -52,7 +54,8 @@ void ConnectionServer::handle_message(Connection hdl, Server::message_ptr msg) {
         std::string type = parsed.at("type").get<std::string>();
 
         if (type == "join")
-            handle_join(hdl, parsed.at("uri").get<std::string>());
+            handle_join(hdl, parsed.at("uri").get<std::string>(),
+                        parsed.value("name", ""));
         else
             slog::warn("unknown message type", {{"type", type}});
     } catch (const std::exception &e) {
@@ -61,21 +64,24 @@ void ConnectionServer::handle_message(Connection hdl, Server::message_ptr msg) {
 }
 
 void ConnectionServer::handle_join(Connection hdl,
-                                   std::string new_connection_uri) {
+                                   std::string new_connection_uri,
+                                   std::string name) {
     node_ids[hdl] = n_nodes;
     n_nodes++;
     nodes.push_back(new_connection_uri);
+    names.push_back(name);
     connections.push_back(hdl);
-    slog::info(
-        "node joined",
-        {{"id", n_nodes - 1}, {"uri", new_connection_uri}, {"nodes", n_nodes}});
+    slog::info("node joined", {{"id", n_nodes - 1},
+                               {"name", name},
+                               {"uri", new_connection_uri},
+                               {"nodes", n_nodes}});
 
     std::vector<int> rings(n_nodes, 0); // node u's ring, all 0 for the clique
-    if (n_nodes <= 5) {
-        // use clique topology when n_nodes <= 5 (arbitrary)
+    if (n_nodes < 2 * nodes_per_ring) {
+        // use clique topology until there are enough nodes for two rings
         topology = build_topology(n_nodes, [](int u, int v) { return u != v; });
     } else {
-        // general case for topology when n_nodes > 5:
+        // general case for topology, at least two rings:
 
         // arbitrary again: divide n_nodes into rings of k nodes:
         int k = nodes_per_ring;
@@ -100,8 +106,11 @@ void ConnectionServer::handle_join(Connection hdl,
             return d == 1 || d == s - 1;
         };
         // are the rings of u and v adjacent?
+        // with ring_loop, the last ring wraps around to the first. with 2
+        // rings they are neighbours already
         auto adjacent_rings = [&](int u, int v) {
-            return (std::abs(ring(u) - ring(v)) == 1);
+            int d = std::abs(ring(u) - ring(v));
+            return d == 1 || (ring_loop && R > 2 && d == R - 1);
         };
         // all together:
         auto edge = [&](int u, int v) {
@@ -139,5 +148,16 @@ void ConnectionServer::handle_join(Connection hdl,
         if (ec)
             slog::warn("send failed", {{"id", u}, {"error", ec.message()}});
     }
-    slog::info("topology sent", {{"epoch", epoch}, {"nodes", n_nodes}});
+    // the whole topology in one line, for utils/convergence.py: every node's
+    // name, ring and the lower ids it dials
+    std::vector<std::vector<int>> dials(n_nodes);
+    for (int u = 0; u < n_nodes; u++)
+        for (int v = 0; v < u; v++)
+            if (topology[v][u])
+                dials[u].push_back(v);
+    slog::info("topology sent", {{"epoch", epoch},
+                                 {"nodes", n_nodes},
+                                 {"names", names},
+                                 {"rings", rings},
+                                 {"peers", dials}});
 }

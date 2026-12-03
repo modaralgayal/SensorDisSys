@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
 # usage: utils/up.sh preset <rings> <nodes per ring> [--viz]
 #        utils/up.sh dynamic [--viz]
+#        utils/up.sh <experiment.env> [--viz]
 #
 # Builds the server image locally and starts the swarm with it. Nothing is pushed to a registry.
-#   preset   starts the connection server and rings * nodes per ring nodes, all at once
-#   dynamic  starts only the connection server, add nodes with utils/add-node.sh
-#   --viz    afterwards, follows the node logs into the live plot convergence.html
-#            (Ctrl-C stops the plot, the swarm keeps running)
+#   preset          starts the connection server and rings * nodes per ring nodes, all at once
+#   dynamic         starts only the connection server, add nodes with utils/add-node.sh
+#   experiment.env  ring size, node settings and a join schedule from a file,
+#                   see experiments/example.env
+#   --viz           afterwards, follows the node logs into the live plot convergence.html
+#                   (Ctrl-C stops the plot and the join schedule, the swarm keeps running)
 # Whatever was deployed before is removed first (utils/down.sh).
 #
 # If k3d is installed, the k3d cluster is created when it doesn't exist yet, and the image
@@ -16,6 +19,9 @@
 #
 # Environment overrides:
 #   NODES_PER_RING  ring size in dynamic mode   (default: 4)
+#   RING_LOOP       1 links the last ring back to the first (default: a chain of rings)
+#   STEP_SIZE, BROADCAST_MS, SEED, WEIGHT_COUNT, WEIGHT_MEAN, WEIGHT_STDDEV
+#                   node settings, see experiments/example.env
 #   IMAGE_NAME      image name without tag      (default: sensordissys-server)
 #   TAG             image tag                   (default: git commit, plus -dirty if the tree has changes)
 #   K3D_CLUSTER     k3d cluster to load into    (default: sensornet)
@@ -33,8 +39,14 @@ case "$1" in
     REPLICAS=0
     VIZ=$2
     ;;
+  *.env)
+    source "$1"
+    PER_RING=${NODES_PER_RING:-4}
+    REPLICAS=${START_NODES:-0}
+    VIZ=$2
+    ;;
   *)
-    echo "usage: utils/up.sh preset <rings> <nodes per ring> [--viz] | dynamic [--viz]" >&2
+    echo "usage: utils/up.sh preset <rings> <nodes per ring> [--viz] | dynamic [--viz] | <experiment.env> [--viz]" >&2
     exit 1
     ;;
 esac
@@ -80,9 +92,24 @@ render() {
 }
 
 render k8s/connserver.yaml | kubectl apply -f -
+if [[ -n "$RING_LOOP" ]]; then
+  kubectl set env deployment/connserver RING_LOOP="$RING_LOOP"
+fi
 kubectl rollout status deployment connserver --timeout=120s
 
 render k8s/statefulset.yaml | kubectl apply -f -
+
+# Node settings, from the experiment file or the environment. Unset ones keep the defaults in the code.
+SETTINGS=()
+for key in STEP_SIZE BROADCAST_MS SEED WEIGHT_COUNT WEIGHT_MEAN WEIGHT_STDDEV; do
+  if [[ -n "${!key}" ]]; then
+    SETTINGS+=("$key=${!key}")
+  fi
+done
+if (( ${#SETTINGS[@]} > 0 )); then
+  kubectl set env statefulset/sensornode "${SETTINGS[@]}"
+fi
+
 if (( REPLICAS > 0 )); then
   kubectl scale statefulset sensornode --replicas=$REPLICAS
   kubectl rollout status statefulset sensornode --timeout=180s
@@ -93,7 +120,24 @@ if [[ "$1" == "dynamic" ]]; then
   echo "Add nodes with utils/add-node.sh [count]"
 fi
 
+# Join schedule: every JOIN_EVERY seconds, JOIN_BATCH more nodes, until there are TOTAL_NODES.
+join_schedule() {
+  local nodes=$REPLICAS
+  while (( nodes < TOTAL_NODES )); do
+    sleep "$JOIN_EVERY"
+    nodes=$(( nodes + JOIN_BATCH < TOTAL_NODES ? nodes + JOIN_BATCH : TOTAL_NODES ))
+    kubectl scale statefulset sensornode --replicas=$nodes >/dev/null
+    echo "Join schedule: $nodes nodes"
+  done
+}
+
 if [[ "$VIZ" == "--viz" ]]; then
+  if [[ -n "$TOTAL_NODES" ]]; then
+    join_schedule &
+    trap "kill $! 2>/dev/null" EXIT
+  fi
   STERN=$(command -v stern || echo build/tools/stern)
-  "$STERN" -l app=sensornode -o raw | python3 utils/convergence.py --live convergence.html
+  "$STERN" -l 'app in (sensornode, connserver)' -o raw | python3 utils/convergence.py --live convergence.html
+elif [[ -n "$TOTAL_NODES" ]]; then
+  join_schedule
 fi

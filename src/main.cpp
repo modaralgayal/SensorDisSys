@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <random>
 #include <set>
@@ -29,6 +30,23 @@ using ConnectionCompare = std::owner_less<Connection>; // because Connection is 
 namespace {
 constexpr int kRetryBaseMs = 1000;  // first reconnect delay
 constexpr int kRetryMaxMs = 30000;  // backoff cap
+
+// Experiment settings come from the environment (see experiments/example.env),
+// unset ones keep the defaults given here.
+double env_double(const char* name, double fallback) {
+    const char* value = std::getenv(name);
+    return value ? std::stod(value) : fallback;
+}
+
+// With SEED set, every run starts from the same weights. The node name is mixed in,
+// so the nodes still start from different weights.
+std::mt19937 make_generator() {
+    const char* seed = std::getenv("SEED");
+    if (!seed) return std::mt19937(std::random_device{}());
+    std::seed_seq seq{static_cast<unsigned>(std::stoul(seed)),
+                      static_cast<unsigned>(std::hash<std::string>{}(slog::node_id()))};
+    return std::mt19937(seq);
+}
 }
 
 class SwarmNode {
@@ -51,8 +69,9 @@ private:
     // a dummy set of weights for initial testing. Should be a separate class in the future.
     std::vector<double> m_weights;
     std::vector<double> running_sum_lambda; // Push sum of all weights that THIS node has sent to far.
-    double step_size = 0.05; // This is how much the difference incoming weights affect
-                            // the vector.
+    double step_size = env_double("STEP_SIZE", 0.05); // This is how much the difference incoming weights affect
+                                                      // the vector.
+    int m_broadcast_ms = static_cast<int>(env_double("BROADCAST_MS", 5000));
 
     json j;
 
@@ -67,14 +86,21 @@ private:
 
     // Node's own weights
     void generate_weights(int feature_count) {
-        std::random_device rdev;
-        std::mt19937 gen(rdev());
-        std::normal_distribution<> dist(0.0, 1.0);
+        std::mt19937 gen = make_generator();
+        std::normal_distribution<> dist(env_double("WEIGHT_MEAN", 0.0), env_double("WEIGHT_STDDEV", 1.0));
         for (int i = 0; i < feature_count; i++) {
             m_weights.push_back(dist(gen));
         }
 
         j["m_weights"] = m_weights;
+        // the starting point of this node, and the settings it runs with, for utils/convergence.py
+        const char* seed = std::getenv("SEED");
+        slog::info("weights generated", {{"weights", m_weights},
+                                         {"step_size", step_size},
+                                         {"broadcast_ms", m_broadcast_ms},
+                                         {"weight_mean", env_double("WEIGHT_MEAN", 0.0)},
+                                         {"weight_stddev", env_double("WEIGHT_STDDEV", 1.0)},
+                                         {"seed", seed ? json(seed) : json(nullptr)}});
     }
 
     void send_text(Connection peer, const std::string& payload, bool outbound) {
@@ -92,7 +118,7 @@ private:
 
     void broadcast() {
         m_server.set_timer(
-            5000, [this](websocketpp::lib::error_code const& error) {
+            m_broadcast_ms, [this](websocketpp::lib::error_code const& error) {
                 if (error) {
                     slog::error("broadcast timer failed", {{"error", error.message()}});
                     return;
@@ -238,7 +264,7 @@ private:
     }
 
     void on_connserver_open() {
-        json join = {{"type", "join"}, {"uri", m_advertise_uri}};
+        json join = {{"type", "join"}, {"uri", m_advertise_uri}, {"name", slog::node_id()}};
         send_text(m_connserver, join.dump(), true);
         m_joined = true;
         slog::info("join sent", {{"uri", m_advertise_uri}});
@@ -311,7 +337,7 @@ private:
 public:
     explicit SwarmNode(std::set<std::string> peers = {})
         : m_signals(m_io_loop, SIGINT, SIGTERM), m_peers_uri(std::move(peers)) {
-        generate_weights(3); // generate a vector of three weights for now
+        generate_weights(static_cast<int>(env_double("WEIGHT_COUNT", 3))); // three weights unless set
         j["type"] = "weights";
         j["epoch"] = m_epoch;
 

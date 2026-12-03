@@ -2,27 +2,36 @@
 """Plot how each node's weights converge, from the nodes' JSON logs.
 
 usage:
-  stern -l app=sensornode -o raw | python3 utils/convergence.py > convergence.html
-  kubectl logs -l app=sensornode --prefix | sed 's/^[^{]*//' | python3 utils/convergence.py > convergence.html
+  stern -l 'app in (sensornode, connserver)' -o raw | python3 utils/convergence.py > convergence.html
+  kubectl logs -l 'app in (sensornode, connserver)' --prefix | sed 's/^[^{]*//' | python3 utils/convergence.py > convergence.html
 
 Live mode keeps reading the stream and rewrites the page every few seconds.
 The page reloads itself, so leave the browser tab open:
-  stern -l app=sensornode -o raw | python3 utils/convergence.py --live convergence.html
+  stern -l 'app in (sensornode, connserver)' -o raw | python3 utils/convergence.py --live convergence.html
 
 Reads JSON log lines on stdin and writes one self-contained HTML page
-(inline SVG, no dependencies). The "broadcast" and "weights updated" events give
-the weights, and "join sent" and "topology applied" give the topology.
+(inline SVG, no dependencies). The "weights generated", "broadcast" and "weights updated"
+events give the weights, and "join sent" and "topology applied" give the topology.
 Each node's value is the mean of its weight vector.
 
-Charts:
-  1. Each node's mean over time, with the current average of all nodes (dashed line).
-  2. The current topology. Each ring is drawn as its own circle, with one band per pair
-     of linked rings (above 64 nodes: an adjacency matrix). Nodes are labelled with their
-     id and filled by their value against the current average, at full color for the
-     largest difference since the last topology change. Links fade as their two ends agree. Logs without ring data get one circle in join order instead.
-  3. Spread over time: the largest difference between two nodes in any single weight,
-     on a log scale. This goes to 0 when the nodes agree.
-  4. Sum of all nodes' means over time. Flat between joins when the total is kept.
+The page:
+  - The key numbers, and the settings the nodes run with.
+  - Each node's value over time, with the current average of all nodes (dashed line).
+    With more than one ring, the lines are colored by ring.
+  - The current topology. Each ring is drawn as its own circle, with one band per pair
+    of linked rings: a snaking grid for a chain of rings, one big circle for a loop of
+    rings (above 64 nodes: an adjacency matrix). Nodes are labelled with
+    their id and filled by their value against the current average, on a log scale:
+    full color for the largest difference since the last topology change, white at
+    1/10000 of it. Links fade the same way as their two
+    ends agree. Logs without ring data get one circle in join order instead.
+  - Spread over time: the largest difference between two nodes in any single weight,
+    on a log scale. This goes to 0 when the nodes agree.
+  - Inside vs between rings: the spread inside each ring, and the spread between the
+    ring averages (dashed). Shows whether the rings agree internally before they
+    agree with each other.
+  - Ring averages: the average of each ring over time, with the average of all nodes
+    (dashed). Shows the rings pulling towards each other.
 Dotted vertical lines mark topology changes (epochs).
 
 The current average is the mean of every node's latest value. It is what the swarm
@@ -42,10 +51,13 @@ import threading
 import time
 from datetime import datetime
 
-EVENTS = ("broadcast", "weights updated")
+EVENTS = ("weights generated", "broadcast", "weights updated")
 LOG_FLOOR = 1e-12   # smallest value on a log axis, so a spread of exactly 0 still has a place
 CIRCLE_MAX = 16     # without ring data, more nodes than this are drawn as a matrix instead of a circle
 RINGS_MAX = 64      # with ring data, more nodes than this are drawn as a matrix instead of rings
+COLOR_DECADES = 4   # powers of ten from full color to white in the topology view
+STALE_AFTER = 15    # seconds without a line from a node before the page warns (at least 3 broadcasts)
+SETTLE_TIME = 10    # seconds after a topology change before connections are expected to match
 PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
            "#8c564b", "#e377c2", "#17becf", "#bcbd22", "#7f7f7f"]
 
@@ -57,9 +69,13 @@ def parse_ts(text):
 def read_records(stream):
     """Yield (kind, node, seconds, value) for each relevant log line.
 
+    kind "settings": value is the node's settings, from its "weights generated" line
     kind "weights":  value is the weight vector
     kind "join":     value is the node's own uri
     kind "topology": value is (epoch, peer uris, id, ring), id and ring are None in older logs
+    kind "assigned": value is (epoch, names, rings, peer ids), the whole topology from the
+                     connection server's "topology sent" line
+    kind "peers":    value is how many connections the node has open, from its "broadcast" line
     """
     for line in stream:
         start = line.find("{")
@@ -72,6 +88,16 @@ def read_records(stream):
         msg, node = rec.get("msg"), rec.get("node")
         if not node:
             continue
+        if msg == "weights generated":
+            settings = {key: rec.get(key) for key in
+                        ("step_size", "broadcast_ms", "weight_mean", "weight_stddev", "seed")}
+            settings["weight_count"] = len(rec.get("weights", []))
+            yield "settings", node, parse_ts(rec["ts"]), settings
+        if msg == "topology sent" and "rings" in rec:
+            yield "assigned", node, parse_ts(rec["ts"]), (rec["epoch"], rec["names"], rec["rings"],
+                                                           rec["peers"])
+        if msg == "broadcast" and "peers" in rec:
+            yield "peers", node, parse_ts(rec["ts"]), rec["peers"]
         if msg in EVENTS and rec.get("weights"):
             yield "weights", node, parse_ts(rec["ts"]), rec["weights"]
         elif msg == "join sent" and rec.get("uri"):
@@ -81,25 +107,57 @@ def read_records(stream):
                                                            rec.get("id"), rec.get("ring"))
 
 
+def spread_of(vectors):
+    """Largest difference between two of the vectors in any single weight."""
+    return max(max(ws) - min(ws) for ws in zip(*vectors))
+
+
 def analyse(records):
     """Turn the records into the data for the page. Times are seconds since the first record.
 
     series:     node -> [(x, mean of its weights)]
     average:    [(x, mean of every node's current mean)], what the swarm converges on
-    spread:     [(x, largest difference between two nodes in any single weight)]
-    total:      [(x, sum of every node's current mean)]
+    spread:     [(x, spread across all nodes)]
+    inside:     ring -> [(x, spread across the nodes of that ring)], once there are two rings
+    between:    [(x, spread across the ring averages)], once there are two rings
+    ring_avg:   ring -> [(x, average of that ring's nodes)], once there are two rings
     epochs:     [(x, epoch)] for the first time each epoch shows up
-    topology:   join order, links, current epoch, rings, and the latest values to color it with
+    settings:   the settings the nodes logged at startup, or None in older logs
+    topology:   join order, links, current epoch, rings, and the latest values to color it with.
+                From the connection server's log when it is there (one consistent picture),
+                otherwise pieced together from the nodes' own topology lines.
+    health:     nodes the page has no recent data from, nodes still on an older epoch, and
+                nodes with a different number of open connections than assigned
     """
     series, latest = {}, {}
     scale = 0.0  # largest distance of a node from the average this epoch, the full color in the view
-    average, spread, total, epochs = [], [], [], []
+    average, spread, epochs, between = [], [], [], []
+    inside, ring_avg = {}, {}
+    settings = None
     joined, uri_node, topology_of = {}, {}, {}
+    ring_now = {}  # node -> ring in its latest topology
+    assigned = None  # (x, epoch, names, rings, peer ids) from the connection server
+    last_seen, open_peers = {}, {}  # node -> x of its latest line, node -> (x, open connections)
     # Lines from different pods can arrive out of order, so go through them in time order.
     records = sorted(records, key=lambda rec: rec[2])
     t0 = records[0][2] if records else 0
     for kind, node, t, value in records:
         x = t - t0
+        if kind != "assigned":
+            last_seen[node] = x
+        if kind == "assigned":
+            if not epochs or value[0] > epochs[-1][1]:
+                epochs.append((x, value[0]))
+                scale = 0.0
+            assigned = (x, *value)
+            ring_now = dict(zip(value[1], value[2]))
+            continue
+        if kind == "peers":
+            open_peers[node] = (x, value)
+            continue
+        if kind == "settings":
+            settings = settings or value
+            continue
         if kind == "join":
             joined.setdefault(node, t)
             uri_node[value] = node
@@ -109,48 +167,143 @@ def analyse(records):
                 epochs.append((x, value[0]))
                 scale = 0.0  # new topology, so a newcomer shows in full color again
             topology_of[node] = value
+            if value[3] is not None and assigned is None:
+                ring_now[node] = value[3]
             continue
 
         series.setdefault(node, []).append((x, sum(value) / len(value)))
         latest[node] = value
         current_sum = sum(sum(w) / len(w) for w in latest.values())
-        total.append((x, current_sum))
         average.append((x, current_sum / len(latest)))
         scale = max(scale, max(abs(sum(w) / len(w) - average[-1][1]) for w in latest.values()))
         if len(latest) > 1:
             # compare the nodes weight by weight, the mean alone can hide a disagreement
-            spread.append((x, max(max(ws) - min(ws) for ws in zip(*latest.values()))))
+            spread.append((x, spread_of(latest.values())))
 
-    # Each link is listed once, by the node that dials it. Peers are uris, so map them to names.
-    edges = {frozenset((node, uri_node[uri]))
-             for node, (_, peers, _, _) in topology_of.items()
-             for uri in peers if uri in uri_node}
+        groups = {}
+        for n, w in latest.items():
+            if n in ring_now:
+                groups.setdefault(ring_now[n], []).append(w)
+        if len(groups) > 1:
+            for ring, vectors in groups.items():
+                if len(vectors) > 1:
+                    inside.setdefault(ring, []).append((x, spread_of(vectors)))
+            ring_means = {ring: [sum(ws) / len(ws) for ws in zip(*vectors)]
+                          for ring, vectors in groups.items()}
+            between.append((x, spread_of(ring_means.values())))
+            for ring, mean in ring_means.items():
+                ring_avg.setdefault(ring, []).append((x, sum(mean) / len(mean)))
+
+    if assigned:
+        _, epoch, names, rings, dials = assigned
+        topology = {
+            "source": "the connection server",
+            "order": names,  # join order
+            "edges": {frozenset((names[u], names[v])) for u in range(len(names)) for v in dials[u]},
+            "epoch": epoch,
+            "ids": {name: i for i, name in enumerate(names)},
+            "rings": dict(zip(names, rings)),
+        }
+    else:
+        # Each link is listed once, by the node that dials it. Peers are uris, so map them to names.
+        topology = {
+            "source": "the nodes' own logs",
+            "order": sorted(joined, key=joined.get),  # join order
+            "edges": {frozenset((node, uri_node[uri]))
+                      for node, (_, peers, _, _) in topology_of.items()
+                      for uri in peers if uri in uri_node},
+            "epoch": max((t[0] for t in topology_of.values()), default=None),
+            "ids": {node: t[2] for node, t in topology_of.items() if t[2] is not None},
+            "rings": {node: t[3] for node, t in topology_of.items() if t[3] is not None},
+        }
+    topology.update({
+        "values": {node: sum(w) / len(w) for node, w in latest.items()},
+        "vectors": latest,
+        "average": average[-1][1] if average else None,
+        "scale": scale,
+    })
+
+    end = records[-1][2] - t0 if records else 0
+    broadcast_s = (settings or {}).get("broadcast_ms", 5000) / 1000
+    stale_after = max(STALE_AFTER, 3 * broadcast_s)
+    nodes = topology["order"]
+    health = {
+        "stale_after": stale_after,
+        "stale": [n for n in nodes if end - last_seen.get(n, -math.inf) > stale_after],
+        "behind": [], "mismatch": [], "checked": assigned is not None,
+    }
+    if assigned and end - assigned[0] > SETTLE_TIME:
+        degree = {n: sum(n in edge for edge in topology["edges"]) for n in nodes}
+        health["behind"] = [n for n in nodes if n in topology_of
+                            and topology_of[n][0] < topology["epoch"] and n not in health["stale"]]
+        # only broadcasts from after the topology had time to settle say something
+        health["mismatch"] = [(n, open_peers[n][1], degree[n]) for n in nodes
+                              if n in open_peers and open_peers[n][0] > assigned[0] + SETTLE_TIME
+                              and open_peers[n][1] != degree[n] and n not in health["stale"]]
     return {
         "series": series,
         "average": average,
         "spread": spread,
-        "total": total,
+        "inside": inside,
+        "between": between,
+        "ring_avg": ring_avg,
         "epochs": epochs,
-        "topology": {
-            "order": sorted(joined, key=joined.get),  # join order
-            "edges": edges,
-            "epoch": max((t[0] for t in topology_of.values()), default=None),
-            "ids": {node: t[2] for node, t in topology_of.items() if t[2] is not None},
-            "rings": {node: t[3] for node, t in topology_of.items() if t[3] is not None},
-            "values": {node: sum(w) / len(w) for node, w in latest.items()},
-            "vectors": latest,
-            "average": average[-1][1] if average else None,
-            "scale": scale,
-        },
+        "settings": settings,
+        "topology": topology,
+        "health": health,
     }
 
 
-def svg_chart(lines, dashed=None, markers=(), log=False, width=900, height=340, pad=56):
+SUPERSCRIPT = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def fmt_number(v, digits=3):
+    """A readable number: 0.0123, and 1.2 × 10⁻⁸ only once plain decimals get too long."""
+    if v == 0:
+        return "0"
+    exponent = math.floor(math.log10(abs(v)))
+    if exponent < -6:
+        mantissa = v / 10 ** exponent
+        power = f"10{str(exponent).translate(SUPERSCRIPT)}"
+        return power if round(mantissa, 1) == 1 else f"{mantissa:.1f} &times; {power}"
+    text = f"{v:.{max(0, digits - 1 - exponent)}f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def nice_step(span, count):
+    """A round step (1, 2 or 5 times a power of ten) that splits span into about count parts."""
+    raw = span / count
+    power = 10 ** math.floor(math.log10(raw))
+    return next(m * power for m in (1, 2, 5, 10) if m * power >= raw)
+
+
+def thin(points, x0, x1, columns, envelope):
+    """One point per pixel column, so the page stays small however long the run is.
+
+    envelope: keep the lowest value in each column instead of the last one. For the spreads:
+    right after a message arrives, a node is briefly ahead of the rest, which spikes the
+    spread for a few milliseconds. The lowest value is what it settles back to.
+    """
+    width = (x1 - x0) / columns or 1
+    kept = {}
+    for x, y in points:
+        column = int((x - x0) / width)
+        if envelope and column in kept:
+            kept[column] = (kept[column][0], min(kept[column][1], y))
+        else:
+            kept[column] = (x, y)
+    return [kept[c] for c in sorted(kept)]
+
+
+def svg_chart(lines, dashed=None, markers=(), log=False, envelope=False, x_range=None,
+              width=900, height=340, pad=52):
     """lines: list of (color, [(x, y), ...]). Returns an SVG string.
 
-    dashed:  [(x, y)] drawn as a dashed black line (the current average)
-    markers: [(x, label)] drawn as vertical lines (the epochs)
-    log:     logarithmic y axis
+    dashed:   [(x, y)] drawn as a dashed black line
+    markers:  [(x, label)] drawn as vertical lines (the epochs)
+    log:      logarithmic y axis
+    envelope: thin the lines to their lowest value per pixel column (see thin)
+    x_range:  (start, end) in seconds, so charts side by side share their time axis
     """
     dashed = dashed or []
 
@@ -159,69 +312,105 @@ def svg_chart(lines, dashed=None, markers=(), log=False, width=900, height=340, 
 
     points = [p for _, pts in lines for p in pts]
     if not points:
-        return "<p>No data.</p>"
+        return '<p class="empty">No data yet.</p>'
     xs = [x for x, _ in points + dashed]
     ys = [fy(y) for _, y in points + dashed]
-    x0, x1 = min(xs), max(xs)
+    x0, x1 = x_range or (min(xs), max(xs))
     if x1 == x0:
         x1 = x0 + 1
     y0, y1 = min(ys), max(ys)
     if y1 - y0 < 1e-9:
         y0, y1 = y0 - 0.5, y1 + 0.5
+    if log:
+        y0, y1 = math.floor(y0), math.ceil(y1)  # whole powers of ten at the edges
+        step = max(1, math.ceil((y1 - y0) / 5))
+        y_ticks = [(v, fmt_number(10.0 ** v)) for v in range(y0, y1 + 1, step)]
+    else:
+        step = nice_step(y1 - y0, 5)
+        y0, y1 = math.floor(y0 / step) * step, math.ceil(y1 / step) * step
+        decimals = max(0, -math.floor(math.log10(step)))
+        y_ticks = [(y0 + i * step, f"{y0 + i * step:.{decimals}f}")
+                   for i in range(round((y1 - y0) / step) + 1)]
+    left, right, top, bottom = pad, width - 12, 12, height - 28
 
     def sx(x):
-        return pad + (x - x0) / (x1 - x0) * (width - 2 * pad)
+        return left + (x - x0) / (x1 - x0) * (right - left)
+
+    def sy_axis(v):  # v is already on the axis scale (log10 on a log axis)
+        return bottom - (v - y0) / (y1 - y0) * (bottom - top)
 
     def sy(y):
-        return height - pad - (fy(y) - y0) / (y1 - y0) * (height - 2 * pad)
+        return sy_axis(fy(y))
 
-    top, bottom = pad / 2, height - pad
-    parts = [f'<svg viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg">',
-             f'<rect x="{pad}" y="{top}" width="{width - 2 * pad}" '
-             f'height="{height - 1.5 * pad}" fill="none" stroke="#ccc"/>']
-    for value in (y0, (y0 + y1) / 2, y1):
-        text = f"{10 ** value:.0e}" if log else f"{value:.3f}"
-        y = height - pad - (value - y0) / (y1 - y0) * (height - 2 * pad)
-        parts.append(f'<text x="{pad - 6}" y="{y + 4}" font-size="11" '
-                     f'text-anchor="end">{text}</text>')
-    for value in (x0, x1):
-        parts.append(f'<text x="{sx(value)}" y="{height - pad + 16}" font-size="11" '
-                     f'text-anchor="middle">{value:.0f}s</text>')
+    def polyline(pts, style):
+        pts = thin(pts, x0, x1, right - left, envelope)
+        coords = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts)
+        return f'<polyline points="{coords}" fill="none" {style}/>'
+
+    parts = [f'<svg viewBox="0 0 {width} {height}" xmlns="http://www.w3.org/2000/svg" '
+             f'font-size="11" fill="#555">']
+    for v, text in y_ticks:
+        parts.append(f'<line x1="{left}" x2="{right}" y1="{sy_axis(v):.1f}" y2="{sy_axis(v):.1f}" '
+                     f'stroke="#eee"/>')
+        parts.append(f'<text x="{left - 6}" y="{sy_axis(v) + 4:.1f}" text-anchor="end">{text}</text>')
+    x_step = nice_step(x1 - x0, 6)
+    for i in range(math.ceil(x0 / x_step), math.floor(x1 / x_step) + 1):
+        parts.append(f'<text x="{sx(i * x_step):.1f}" y="{bottom + 18}" '
+                     f'text-anchor="middle">{i * x_step:g}s</text>')
+    parts.append(f'<rect x="{left}" y="{top}" width="{right - left}" height="{bottom - top}" '
+                 f'fill="none" stroke="#ccc"/>')
+    last_label = -1e9
     for x, label in markers:
         if x0 <= x <= x1:
             parts.append(f'<line x1="{sx(x):.1f}" x2="{sx(x):.1f}" y1="{top}" y2="{bottom}" '
                          f'stroke="#bbb" stroke-dasharray="2 3"/>')
-            parts.append(f'<text x="{sx(x) + 3:.1f}" y="{top + 11}" font-size="10" '
-                         f'fill="#888">{html.escape(str(label))}</text>')
-    if dashed:
-        coords = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in dashed)
-        parts.append(f'<polyline points="{coords}" fill="none" stroke="#000" '
-                     f'stroke-dasharray="6 4"/>')
+            if sx(x) - last_label > 28:  # joins close together would write over each other
+                parts.append(f'<text x="{sx(x) + 3:.1f}" y="{top + 11}" font-size="10" '
+                             f'fill="#999">{html.escape(str(label))}</text>')
+                last_label = sx(x)
     for color, pts in lines:
-        coords = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts)
-        parts.append(f'<polyline points="{coords}" fill="none" stroke="{color}" '
-                     f'stroke-width="2"/>')
+        parts.append(polyline(pts, f'stroke="{color}" stroke-width="1.6" stroke-opacity="0.85"'))
+    if dashed:
+        parts.append(polyline(dashed, 'stroke="#000" stroke-width="1.6" stroke-dasharray="6 4"'))
     parts.append("</svg>")
     return "\n".join(parts)
+
+
+def intensity(difference, scale):
+    """How strongly to show a difference, from 0 to 1, on a log scale like the spread charts.
+
+    1 at the largest difference of this epoch, and every factor of ten less takes off
+    1 / COLOR_DECADES, so the colors keep fading for as long as the nodes keep converging.
+    """
+    if not scale or difference <= 0:
+        return 0.0
+    return max(0.0, min(1.0, 1 + math.log10(difference / scale) / COLOR_DECADES))
 
 
 def value_color(node, look):
     """Fill for a node: blue below the current average, white at it, red above it."""
     value = look["values"].get(node)
-    if value is None or not look["scale"]:
+    if value is None:
         return "#ddd"
-    t = max(-1.0, min(1.0, (value - look["average"]) / look["scale"]))
-    end = (178, 24, 43) if t > 0 else (33, 102, 172)
-    r, g, b = (round(255 + (c - 255) * abs(t)) for c in end)
+    t = intensity(abs(value - look["average"]), look["scale"])
+    end = (178, 24, 43) if value > look["average"] else (33, 102, 172)
+    r, g, b = (round(255 + (c - 255) * t) for c in end)
     return f"rgb({r},{g},{b})"
 
 
 def disagreement(a, b, look):
-    """0 when the two nodes hold the same weights, 1 at the full color difference of this epoch."""
+    """0 when the two nodes hold the same weights, 1 at the largest difference of this epoch."""
     va, vb = look["vectors"].get(a), look["vectors"].get(b)
-    if va is None or vb is None or not look["scale"]:
+    if va is None or vb is None:
         return 0.0
-    return min(1.0, max(abs(x - y) for x, y in zip(va, vb)) / look["scale"])
+    return intensity(max(abs(x - y) for x, y in zip(va, vb)), look["scale"])
+
+
+def tint(color, amount):
+    """color (#rrggbb) mixed with white, as a solid color: amount 0 is white, 1 is the color."""
+    rgb = (int(color[i:i + 2], 16) for i in (1, 3, 5))
+    r, g, b = (round(255 + (c - 255) * amount) for c in rgb)
+    return f"rgb({r},{g},{b})"
 
 
 def svg_link(x1, y1, x2, y2, strength, width=1.0):
@@ -250,19 +439,20 @@ def tip(node, topology, degree):
     return ", ".join(parts)
 
 
-def svg_topology(topology, colors, degree, size=420):
+def svg_topology(topology, ring_colors, degree, size=420):
     """Pick the clearest view for the number of nodes and the data the logs have."""
     order = topology["order"]
     if not order:
-        return "<p>No nodes have joined yet.</p>"
+        return '<p class="empty">No nodes have joined yet.</p>'
     if topology["rings"] and len(order) <= RINGS_MAX:
-        return svg_rings(topology, colors, degree, size)
+        return svg_rings(topology, ring_colors, degree, size)
     if len(order) <= CIRCLE_MAX:
-        return svg_circle(topology, colors, degree, size)
-    return svg_matrix(order, topology["edges"], colors, size)
+        return svg_circle(topology, degree, size)
+    node_colors = {node: ring_colors.get(topology["rings"].get(node), "#999") for node in order}
+    return svg_matrix(order, topology["edges"], node_colors, size)
 
 
-def svg_circle(topology, colors, degree, size, pad=40):
+def svg_circle(topology, degree, size, pad=40):
     """All nodes on one circle in join order, with a line per link. Used for logs without rings."""
     order = topology["order"]
     center = size / 2
@@ -290,12 +480,13 @@ def svg_circle(topology, colors, degree, size, pad=40):
     return "\n".join(parts)
 
 
-def svg_rings(topology, colors, degree, size):
-    """Each ring as its own small circle, laid out in a grid in ring order.
+def svg_rings(topology, ring_colors, degree, size):
+    """Each ring as its own small circle.
 
-    The grid snakes (left to right, then right to left), so neighbouring rings sit next to each
-    other. Every node of a ring links to every node of the next ring, so those links are drawn
-    as one band per pair of rings, shaded by the largest disagreement among them.
+    Every node of a ring links to every node of the next ring, so those links are drawn as one
+    band per pair of rings, shaded by the largest disagreement among them. A chain of rings is
+    laid out in a grid that snakes (left to right, then right to left), so neighbouring rings
+    sit next to each other. A loop of rings (RING_LOOP=1) goes around one big circle instead.
     """
     members = {}
     for node in topology["order"]:
@@ -305,16 +496,45 @@ def svg_rings(topology, colors, degree, size):
         nodes.sort(key=topology["ids"].get)  # around the ring in id order
     rings = sorted(members)
 
-    cols = math.ceil(math.sqrt(len(rings)))
-    rows = math.ceil(len(rings) / cols)
-    cell = size / cols
-    ring_radius = cell * 0.3
-    center = {}
-    for i, ring in enumerate(rings):
-        row, col = divmod(i, cols)
-        if row % 2:
-            col = cols - 1 - col
-        center[ring] = ((col + 0.5) * cell, (row + 0.5) * cell)
+    inside, between = [], {}
+    for edge in topology["edges"]:
+        a, b = sorted(edge, key=lambda n: topology["rings"].get(n, -1))
+        if a not in topology["rings"] or b not in topology["rings"]:
+            continue
+        ra, rb = topology["rings"][a], topology["rings"][b]
+        if ra == rb:
+            inside.append((a, b))
+        else:
+            between.setdefault((ra, rb), []).append(disagreement(a, b, topology))
+    loop = len(rings) > 2 and (rings[0], rings[-1]) in between
+    largest = max(len(nodes) for nodes in members.values())
+
+    if loop:
+        # the rings around one big circle, ring 0 at the top, as big as fits without overlap
+        s = math.sin(math.pi / len(rings))
+        disk = size / 2 * s / (1 + s) * 0.85
+        big = size / 2 - disk - 2
+        ring_radius = disk * 0.68
+        node_r = min(13.0, 0.7 * math.pi * ring_radius / largest, disk - ring_radius - 2)
+        height = size
+        center = {}
+        for i, ring in enumerate(rings):
+            angle = 2 * math.pi * i / len(rings) - math.pi / 2
+            center[ring] = (size / 2 + big * math.cos(angle), size / 2 + big * math.sin(angle))
+    else:
+        cols = math.ceil(math.sqrt(len(rings)))
+        rows = math.ceil(len(rings) / cols)
+        cell = size / cols
+        ring_radius = cell * 0.3
+        node_r = min(13.0, 0.7 * math.pi * ring_radius / largest)
+        disk = ring_radius + node_r + 6
+        height = rows * cell
+        center = {}
+        for i, ring in enumerate(rings):
+            row, col = divmod(i, cols)
+            if row % 2:
+                col = cols - 1 - col
+            center[ring] = ((col + 0.5) * cell, (row + 0.5) * cell)
 
     pos = {}
     for ring, nodes in members.items():
@@ -323,35 +543,28 @@ def svg_rings(topology, colors, degree, size):
         for i, node in enumerate(nodes):
             angle = 2 * math.pi * i / len(nodes) - math.pi / 2
             pos[node] = (cx + radius * math.cos(angle), cy + radius * math.sin(angle))
-    node_r = min(13.0, 0.7 * math.pi * ring_radius / max(len(n) for n in members.values()))
 
-    inside, between = [], {}
-    for edge in topology["edges"]:
-        a, b = sorted(edge, key=lambda n: topology["rings"].get(n, -1))
-        if a not in pos or b not in pos:
-            continue
-        ra, rb = topology["rings"][a], topology["rings"][b]
-        if ra == rb:
-            inside.append((a, b))
-        else:
-            between.setdefault((ra, rb), []).append(disagreement(a, b, topology))
-
-    disk = ring_radius + node_r + 6
-    parts = [f'<svg viewBox="0 0 {size} {rows * cell:.0f}" xmlns="http://www.w3.org/2000/svg">']
+    band = min(disk * 0.08, 4.0)  # up to 4x this while the rings disagree
+    parts = [f'<svg viewBox="0 0 {size} {height:.0f}" xmlns="http://www.w3.org/2000/svg">']
     # bands from center to center, the disks drawn on top leave the part between the rings
     for (ra, rb), strengths in between.items():
         (x1, y1), (x2, y2) = center[ra], center[rb]
-        parts.append(svg_link(x1, y1, x2, y2, max(strengths), width=cell * 0.05))
+        parts.append(svg_link(x1, y1, x2, y2, max(strengths), width=band))
     for ring in rings:
         cx, cy = center[ring]
-        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{disk:.1f}" fill="#f4f4f4" '
-                     f'stroke="#ddd"/>')
-        parts.append(f'<text x="{cx:.1f}" y="{cy + 4:.1f}" font-size="11" fill="#aaa" '
-                     f'text-anchor="middle">ring {ring}</text>')
+        # tinted with the ring's color in the charts; a lone clique stays grey
+        color = ring_colors[ring] if len(rings) > 1 else "#999999"
+        # solid, so the bands behind it only show between the rings
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{disk:.1f}" fill="{tint(color, 0.08)}" '
+                     f'stroke="{tint(color, 0.45)}"/>')
+        parts.append(f'<text x="{cx:.1f}" y="{cy + 4:.1f}" font-size="{min(11.0, disk / 3):.1f}" '
+                     f'fill="{color}" text-anchor="middle">ring {ring}</text>')
     for (ra, rb), strengths in between.items():
         (x1, y1), (x2, y2) = center[ra], center[rb]
-        parts.append(f'<text x="{(x1 + x2) / 2:.1f}" y="{(y1 + y2) / 2 - cell * 0.05:.1f}" '
-                     f'font-size="10" fill="#666" text-anchor="middle">{len(strengths)} links</text>')
+        parts.append(f'<text x="{(x1 + x2) / 2:.1f}" y="{(y1 + y2) / 2 + 4:.1f}" font-size="11" '
+                     f'fill="#333" stroke="#fff" stroke-width="3" paint-order="stroke" '
+                     f'text-anchor="middle"><title>{len(strengths)} links between ring {ra} '
+                     f'and ring {rb}</title>{len(strengths)}</text>')
     for a, b in inside:
         (x1, y1), (x2, y2) = pos[a], pos[b]
         parts.append(svg_link(x1, y1, x2, y2, disagreement(a, b, topology)))
@@ -395,88 +608,174 @@ def svg_matrix(order, edges, colors, size, pad=24):
     return "\n".join(parts)
 
 
-def legend(nodes):
-    items = "".join(f'<span style="margin-right:14px"><span style="color:{color}">'
-                    f'&#9632;</span> {html.escape(node)}</span>'
-                    for node, color in nodes)
-    return f'<div>{items}</div>'
+def legend(items):
+    spans = "".join(f'<span><span style="color:{color}">&#9632;</span> {html.escape(name)}</span>'
+                    for name, color in items)
+    return f'<div class="key">{spans}</div>'
+
+
+def settings_text(settings):
+    if not settings:
+        return "Settings: not in these logs (nodes from before the settings were logged)."
+    seed = settings["seed"] if settings["seed"] is not None else "random"
+    return (f'Step size {settings["step_size"]:g} &middot; broadcast every '
+            f'{settings["broadcast_ms"] / 1000:g} s &middot; {settings["weight_count"]} weights per node, '
+            f'starting from mean {settings["weight_mean"]:g}, std {settings["weight_stddev"]:g} '
+            f'&middot; seed {seed}')
+
+
+def health_text(health, has_nodes):
+    """One line on whether the page can be trusted: missing data, old epochs, missing links."""
+    if not has_nodes:
+        return ""
+
+    def names(nodes):
+        shown = ", ".join(nodes[:8]) + (", ..." if len(nodes) > 8 else "")
+        return html.escape(shown)
+
+    problems = []
+    if health["stale"]:
+        problems.append(f'<span title="{names(health["stale"])}">no data from {len(health["stale"])} '
+                        f'node(s) for over {health["stale_after"]:g} s, so their lines are frozen '
+                        f'here (missing logs, or the node is stuck)</span>')
+    if health["behind"]:
+        problems.append(f'<span title="{names(health["behind"])}">{len(health["behind"])} node(s) '
+                        f'still on an older epoch</span>')
+    if health["mismatch"]:
+        detail = names([f"{n}: {have} of {want}" for n, have, want in health["mismatch"]])
+        problems.append(f'<span title="{detail}">{len(health["mismatch"])} node(s) with a different '
+                        f'number of connections than assigned</span>')
+    if problems:
+        return ('<div class="health warn">&#9888; ' + "; ".join(problems)
+                + '. Hover for the nodes.</div>')
+    checked = ", connections match the assigned topology" if health["checked"] else ""
+    return f'<div class="health ok">&#10003; All nodes reporting{checked}.</div>'
 
 
 def render(stats, refresh=None):
     series, topology = stats["series"], stats["topology"]
     nodes = sorted(set(series) | set(topology["order"]))
-    colors = {node: PALETTE[i % len(PALETTE)] for i, node in enumerate(nodes)}
+    rings = sorted(set(topology["rings"].values()))
+    ring_colors = {ring: PALETTE[i % len(PALETTE)] for i, ring in enumerate(rings)}
+    if len(rings) > 1:
+        # one color per ring: 40 different colors can't be told apart anyway
+        colors = {node: ring_colors.get(topology["rings"].get(node), "#999") for node in nodes}
+        key = legend([(f"ring {ring}", ring_colors[ring]) for ring in rings])
+    else:
+        colors = {node: PALETTE[i % len(PALETTE)] for i, node in enumerate(nodes)}
+        key = legend([(node, colors[node]) for node in nodes])
     markers = [(x, f"e{epoch}") for x, epoch in stats["epochs"]]
+    end = max((pts[-1][0] for pts in series.values()), default=0)
 
     means = svg_chart([(colors[n], series[n]) for n in sorted(series)],
-                      dashed=stats["average"], markers=markers)
-    spread_svg = svg_chart([("#333", stats["spread"])], markers=markers, log=True)
-    total_svg = svg_chart([("#333", stats["total"])], markers=markers)
+                      dashed=stats["average"], markers=markers, x_range=(0, end))
+    small = {"markers": markers, "x_range": (0, end), "width": 480, "height": 300}
+    spread_svg = svg_chart([("#333", stats["spread"])], log=True, envelope=True, **small)
+    if stats["ring_avg"]:
+        ring_avg_svg = svg_chart([(ring_colors.get(ring, "#999"), pts)
+                                  for ring, pts in sorted(stats["ring_avg"].items())],
+                                 dashed=stats["average"], **small)
+    else:
+        ring_avg_svg = '<p class="empty">Appears once there are two rings.</p>'
+    if stats["between"]:
+        rings_svg = svg_chart([(ring_colors.get(ring, "#999"), pts)
+                               for ring, pts in sorted(stats["inside"].items())],
+                              dashed=stats["between"], log=True, envelope=True, **small)
+    else:
+        rings_svg = '<p class="empty">Appears once there are two rings.</p>'
 
     degree = {node: sum(node in edge for edge in topology["edges"]) for node in topology["order"]}
-    topology_svg = svg_topology(topology, colors, degree)
+    topology_svg = svg_topology(topology, ring_colors, degree)
     topology_text = f'{len(topology["edges"])} links'
-    if topology["rings"]:
-        topology_text += f' &middot; {len(set(topology["rings"].values()))} rings'
-    if topology["epoch"] is not None:
-        topology_text += f' &middot; epoch {topology["epoch"]}'
-    if degree:
+    if len(rings) > 2:
+        ring_pairs = {frozenset(topology["rings"].get(n) for n in edge) for edge in topology["edges"]}
+        linked = frozenset((rings[0], rings[-1])) in ring_pairs
+        topology_text += " &middot; loop of rings" if linked else " &middot; chain of rings"
+    if degree and min(degree.values()) == max(degree.values()):
+        topology_text += f' &middot; degree {min(degree.values())}'
+    elif degree:
         avg = sum(degree.values()) / len(degree)
         topology_text += (f' &middot; degree {min(degree.values())}&ndash;{max(degree.values())}'
                           f' (avg {avg:.1f})')
 
+    def stat(label, value):
+        return f'<div class="stat"><div class="label">{label}</div><div class="value">{value}</div></div>'
+
     average = stats["average"][-1][1] if stats["average"] else None
-    average_text = "n/a" if average is None else f"{average:.4f}"
+    spread = stats["spread"][-1][1] if stats["spread"] else None
+    stat_strip = "".join([
+        stat("Nodes", len(nodes)),
+        stat("Rings", len(rings) if rings else "&ndash;"),
+        stat("Epoch", topology["epoch"] if topology["epoch"] is not None else "&ndash;"),
+        stat("Current average", "&ndash;" if average is None else f"{average:.4f}"),
+        stat("Spread", "&ndash;" if spread is None else fmt_number(spread)),
+    ])
     waiting = ("" if series else
-               "<p><i>Waiting for weights. They appear once at least two nodes are connected.</i></p>")
+               '<p class="empty">Waiting for nodes. Each node shows up once it has started.</p>')
     refresh_tag = (f'<meta http-equiv="refresh" content="{refresh}">'
                    if refresh else "")
     return f"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Convergence</title>{refresh_tag}
 <style>
- body {{ font-family: sans-serif; margin: 24px; color: #222; }}
- svg {{ max-width: 100%; height: auto; }}
- h2 {{ margin-bottom: 4px; }}
- .note {{ color: #666; font-size: 0.9em; }}
- .row {{ display: flex; flex-wrap: wrap; gap: 24px; align-items: flex-start; }}
- .row > div {{ min-width: 0; }}
- .wide {{ flex: 2 1 520px; }}
- .narrow {{ flex: 1 1 300px; max-width: 460px; }}
- .half {{ flex: 1 1 420px; }}
+ body {{ font-family: system-ui, sans-serif; margin: 0; padding: 20px 28px; background: #f5f6f8; color: #222; }}
+ h1 {{ margin: 0 0 12px; font-size: 22px; }}
+ h2 {{ margin: 0 0 2px; font-size: 15px; }}
+ .stats {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+ .stat {{ background: #fff; border: 1px solid #e2e4e8; border-radius: 6px; padding: 6px 14px; min-width: 80px; }}
+ .stat .label {{ font-size: 11px; color: #777; text-transform: uppercase; letter-spacing: .04em; }}
+ .stat .value {{ font-size: 18px; font-weight: 600; }}
+ .settings {{ margin-top: 8px; font-size: 12px; color: #666; }}
+ .health {{ margin-top: 8px; font-size: 13px; padding: 6px 10px; border-radius: 6px; display: inline-block; }}
+ .health.ok {{ color: #2e6b30; background: #e8f3e8; }}
+ .health.warn {{ color: #7a4a00; background: #fff1d6; border: 1px solid #f0c36d; }}
+ .grid {{ display: grid; gap: 16px; margin-top: 16px; align-items: start; }}
+ .top {{ grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }}
+ .bottom {{ grid-template-columns: repeat(3, minmax(0, 1fr)); }}
+ @media (max-width: 1100px) {{ .top, .bottom {{ grid-template-columns: minmax(0, 1fr); }} }}
+ .card {{ background: #fff; border: 1px solid #e2e4e8; border-radius: 8px; padding: 12px 14px; }}
+ .note {{ color: #666; font-size: 12px; margin-bottom: 6px; }}
+ .key {{ font-size: 12px; margin-bottom: 4px; display: flex; flex-wrap: wrap; gap: 4px 12px; }}
+ .empty {{ color: #888; font-style: italic; }}
+ svg {{ width: 100%; height: auto; display: block; }}
 </style></head>
 <body>
-<h1>Weight convergence</h1>
-<p>Nodes: {len(nodes)} &middot; Current average (dashed): <b>{average_text}</b></p>
+<h1>Swarm convergence</h1>
+<div class="stats">{stat_strip}</div>
+<div class="settings">{settings_text(stats["settings"])}</div>
+{health_text(stats["health"], bool(topology["order"]))}
 {waiting}
-<div class="row">
-<div class="wide">
-<h2>Node means over time</h2>
-{legend([(n, colors[n]) for n in nodes])}
+<div class="grid top">
+<section class="card">
+<h2>Node values over time</h2>
+<div class="note">One line per node (the mean of its weights). Dashed: the average of all nodes,
+where they end up. Dotted: topology changes.</div>
+{key}
 {means}
-<div class="note">Dashed: the average of every node's current value, which is what the nodes converge on.
-Dotted lines: topology changes (epochs).</div>
-</div>
-<div class="narrow">
+</section>
+<section class="card">
 <h2>Topology</h2>
-<div>{topology_text}</div>
-<div class="note">Fill: a node's value, <span style="color:#2166ac">&#9632;</span> below the
-current average, &#9633; at it, <span style="color:#b2182b">&#9632;</span> above it.
-Full color is the largest difference since the last topology change.
-Links fade as their two ends agree. Numbers are node ids (join order); hover a node for its pod.</div>
+<div class="note">As assigned by {topology["source"]}. {topology_text}. Color: <span style="color:#2166ac">&#9632;</span> below the average,
+<span style="color:#b2182b">&#9632;</span> above it, white when it agrees (log scale). Dark links: the two
+ends still disagree. Numbers on the bands: links between two rings. Hover a node for details.</div>
 {topology_svg}
+</section>
 </div>
-</div>
-<div class="row">
-<div class="half">
-<h2>Spread across nodes</h2>
-<div class="note">Largest max &minus; min across nodes of any single weight. Log scale.</div>
+<div class="grid bottom">
+<section class="card">
+<h2>Spread across all nodes</h2>
+<div class="note">Biggest difference between two nodes. Log scale.</div>
 {spread_svg}
-</div>
-<div class="half">
-<h2>Sum of node values</h2>
-<div class="note">Sum of every node's mean. Flat between joins when the averaging keeps the total.</div>
-{total_svg}
-</div>
+</section>
+<section class="card">
+<h2>Inside vs between rings</h2>
+<div class="note">Solid: spread inside each ring. Dashed: spread between the ring averages. Log scale.</div>
+{rings_svg}
+</section>
+<section class="card">
+<h2>Ring averages</h2>
+<div class="note">The average of each ring. Dashed: the average of all nodes.</div>
+{ring_avg_svg}
+</section>
 </div>
 </body></html>
 """

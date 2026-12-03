@@ -69,7 +69,10 @@ sed 's/__NODES_PER_RING__/4/' k8s/connserver.yaml | kubectl apply -f -
 kubectl rollout status deployment connserver
 ```
 
-Up to 5 nodes are connected as a clique. After that, the nodes form rings of this size.
+The nodes are connected as a clique until there are enough of them for two rings.
+After that, they form rings of this size, each linked to the next. To link the last ring
+back to the first as well, set `RING_LOOP=1` on the connection server:
+`kubectl set env deployment/connserver RING_LOOP=1` (before adding nodes).
 
 ---
 
@@ -182,5 +185,6 @@ utils/down.sh --cluster
 ## Notes
 
 - `utils/up.sh preset <rings> <nodes per ring>` and `utils/up.sh dynamic` build the image locally and deploy the connection server and the nodes. They never push to a registry. If `k3d` is installed, they create the cluster `sensornet` when it does not exist yet and load the image into it. Otherwise they only build the image, and you must make it available to the cluster yourself (push it to a registry the cluster can reach, then set `IMAGE_NAME` to that name). Overrides: `NODES_PER_RING` (dynamic mode, default 4), `IMAGE_NAME`, `TAG` (default: git commit, with `-dirty` if the tree has changes), and `K3D_CLUSTER`. Example: `TAG=0.3.0 K3D_CLUSTER=mycluster utils/up.sh preset 2 4`.
+- `utils/up.sh <experiment.env>` reads the ring size, a join schedule and the node settings from a file (see `experiments/example.env`). The node settings are environment variables on the StatefulSet (`STEP_SIZE`, `BROADCAST_MS`, `SEED`, `WEIGHT_COUNT`, `WEIGHT_MEAN`, `WEIGHT_STDDEV`); the nodes use their defaults for the ones that are not set. To change them by hand: `kubectl set env statefulset/sensornode STEP_SIZE=0.1` (this restarts the pods, see step 7).
 - `utils/add-node.sh [count]` adds nodes to a running swarm, and `utils/down.sh` removes it. `utils/down.sh --cluster` deletes the k3d cluster too.
 - The connection server only lets the higher-numbered node dial each link, so every link is one connection. Messages flow both ways over it.
