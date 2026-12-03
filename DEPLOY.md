@@ -182,5 +182,5 @@ The Service `sensornode` is deleted together with the StatefulSet file, because 
 
 ## Notes
 
-- `utils/redeploy.sh` builds the image, pushes it to Docker Hub (`modaralgayal/sensordissys-server`), and deploys that exact tag. The tag defaults to the current git commit (with `-dirty` if there are uncommitted changes). Override it with `TAG=0.3.0 utils/redeploy.sh 2 2`. You must be logged in to Docker Hub (`docker login`). The cluster nodes must be able to reach Docker Hub.
+- `utils/redeploy.sh` builds the image locally and deploys it. It never pushes to a registry. If a k3d cluster named `sensornet` exists, the image is loaded into it. Otherwise it only builds the image, and you must make it available to the cluster yourself (push it to a registry the cluster can reach, then set `IMAGE_NAME` to that name). Overrides: `IMAGE_NAME`, `TAG` (default: git commit, with `-dirty` if the tree has changes), and `K3D_CLUSTER`. Example: `TAG=0.3.0 K3D_CLUSTER=mycluster utils/redeploy.sh 2 2`.
 - The topology generator only lets the higher-numbered node dial each link. Check this against the messaging design before relying on the topology's connectivity.
