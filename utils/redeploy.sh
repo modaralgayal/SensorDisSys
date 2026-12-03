@@ -8,7 +8,13 @@ set -eo pipefail
 cd "$(dirname "$0")/.."
 
 IMAGE=modaralgayal/sensordissys-server
-TAG=${TAG:-$(git rev-parse --short HEAD)$([[ -n "$(git status --porcelain)" ]] && echo -dirty)}
+if [[ -z "${TAG:-}" ]]; then
+  TAG=$(git rev-parse --short HEAD)
+  # if-conditions are exempt from set -e; a bare "[[ ]] && echo" would exit silently on a clean tree.
+  if [[ -n "$(git status --porcelain)" ]]; then
+    TAG="$TAG-dirty"
+  fi
+fi
 FULL_IMAGE="$IMAGE:$TAG"
 echo "Using image $FULL_IMAGE"
 
