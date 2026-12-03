@@ -56,3 +56,44 @@ target_link_libraries(${PROJECT_NAME} PRIVATE
 target_compile_options(${PROJECT_NAME} PRIVATE
     -Wall -Wextra -Wpedantic -Wshadow -Wconversion
 )
+
+# ---- optional tool: stern (live log viewer for the cluster) ----
+# Not needed to build the project. Download it with:
+#   cmake --build build --target stern
+# The binary ends up in build/tools/stern. Change the version with -DSTERN_VERSION=...
+set(STERN_VERSION "1.30.0" CACHE STRING "stern release to download")
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(_stern_os "linux")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(_stern_os "darwin")
+else()
+    message(STATUS "stern target: no download for ${CMAKE_SYSTEM_NAME}; see https://github.com/stern/stern/releases")
+endif()
+
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+    set(_stern_arch "amd64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+    set(_stern_arch "arm64")
+endif()
+
+if(_stern_os AND _stern_arch)
+    set(_stern_base "stern_${STERN_VERSION}_${_stern_os}_${_stern_arch}")
+    set(_stern_url "https://github.com/stern/stern/releases/download/v${STERN_VERSION}/${_stern_base}.tar.gz")
+    set(_stern_dir "${CMAKE_BINARY_DIR}/tools")
+    set(_stern_archive "${_stern_dir}/${_stern_base}.tar.gz")
+
+    file(MAKE_DIRECTORY "${_stern_dir}")
+
+    # Only downloads when build/tools/stern is missing.
+    add_custom_command(
+        OUTPUT "${_stern_dir}/stern"
+        COMMAND curl -fsSL -o "${_stern_archive}" "${_stern_url}"
+        COMMAND ${CMAKE_COMMAND} -E tar xzf "${_stern_archive}"
+        COMMAND ${CMAKE_COMMAND} -E rm -f "${_stern_archive}"
+        WORKING_DIRECTORY "${_stern_dir}"
+        COMMENT "Downloading stern ${STERN_VERSION} (${_stern_os}/${_stern_arch})"
+        VERBATIM
+    )
+    add_custom_target(stern DEPENDS "${_stern_dir}/stern")
+endif()
