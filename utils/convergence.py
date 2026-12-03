@@ -16,9 +16,10 @@ Each node's value is the mean of its weight vector.
 
 Charts:
   1. Each node's mean over time, with the current average of all nodes (dashed line).
-  2. The current topology: the nodes on a circle in join order, with their links and
-     degree. Each node has the same color as its line in chart 1. Above 16 nodes it
-     is drawn as an adjacency matrix instead.
+  2. The current topology. Each ring is drawn as its own circle, with one band per pair
+     of linked rings (above 64 nodes: an adjacency matrix). Nodes are labelled with their
+     id and filled by their value against the current average, at full color for the
+     largest difference since the last topology change. Links fade as their two ends agree. Logs without ring data get one circle in join order instead.
   3. Spread over time: the largest difference between two nodes in any single weight,
      on a log scale. This goes to 0 when the nodes agree.
   4. Sum of all nodes' means over time. Flat between joins when the total is kept.
@@ -43,7 +44,8 @@ from datetime import datetime
 
 EVENTS = ("broadcast", "weights updated")
 LOG_FLOOR = 1e-12   # smallest value on a log axis, so a spread of exactly 0 still has a place
-MATRIX_ABOVE = 16   # above this many nodes, the topology is drawn as a matrix instead of a circle
+CIRCLE_MAX = 16     # without ring data, more nodes than this are drawn as a matrix instead of a circle
+RINGS_MAX = 64      # with ring data, more nodes than this are drawn as a matrix instead of rings
 PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
            "#8c564b", "#e377c2", "#17becf", "#bcbd22", "#7f7f7f"]
 
@@ -57,7 +59,7 @@ def read_records(stream):
 
     kind "weights":  value is the weight vector
     kind "join":     value is the node's own uri
-    kind "topology": value is (epoch, peer uris)
+    kind "topology": value is (epoch, peer uris, id, ring), id and ring are None in older logs
     """
     for line in stream:
         start = line.find("{")
@@ -75,7 +77,8 @@ def read_records(stream):
         elif msg == "join sent" and rec.get("uri"):
             yield "join", node, parse_ts(rec["ts"]), rec["uri"]
         elif msg == "topology applied":
-            yield "topology", node, parse_ts(rec["ts"]), (rec.get("epoch", 0), rec.get("peers", []))
+            yield "topology", node, parse_ts(rec["ts"]), (rec.get("epoch", 0), rec.get("peers", []),
+                                                           rec.get("id"), rec.get("ring"))
 
 
 def analyse(records):
@@ -86,9 +89,10 @@ def analyse(records):
     spread:     [(x, largest difference between two nodes in any single weight)]
     total:      [(x, sum of every node's current mean)]
     epochs:     [(x, epoch)] for the first time each epoch shows up
-    topology:   join order, links and current epoch
+    topology:   join order, links, current epoch, rings, and the latest values to color it with
     """
     series, latest = {}, {}
+    scale = 0.0  # largest distance of a node from the average this epoch, the full color in the view
     average, spread, total, epochs = [], [], [], []
     joined, uri_node, topology_of = {}, {}, {}
     # Lines from different pods can arrive out of order, so go through them in time order.
@@ -103,6 +107,7 @@ def analyse(records):
         if kind == "topology":
             if not epochs or value[0] > epochs[-1][1]:
                 epochs.append((x, value[0]))
+                scale = 0.0  # new topology, so a newcomer shows in full color again
             topology_of[node] = value
             continue
 
@@ -111,13 +116,14 @@ def analyse(records):
         current_sum = sum(sum(w) / len(w) for w in latest.values())
         total.append((x, current_sum))
         average.append((x, current_sum / len(latest)))
+        scale = max(scale, max(abs(sum(w) / len(w) - average[-1][1]) for w in latest.values()))
         if len(latest) > 1:
             # compare the nodes weight by weight, the mean alone can hide a disagreement
             spread.append((x, max(max(ws) - min(ws) for ws in zip(*latest.values()))))
 
     # Each link is listed once, by the node that dials it. Peers are uris, so map them to names.
     edges = {frozenset((node, uri_node[uri]))
-             for node, (_, peers) in topology_of.items()
+             for node, (_, peers, _, _) in topology_of.items()
              for uri in peers if uri in uri_node}
     return {
         "series": series,
@@ -128,7 +134,13 @@ def analyse(records):
         "topology": {
             "order": sorted(joined, key=joined.get),  # join order
             "edges": edges,
-            "epoch": max((epoch for epoch, _ in topology_of.values()), default=None),
+            "epoch": max((t[0] for t in topology_of.values()), default=None),
+            "ids": {node: t[2] for node, t in topology_of.items() if t[2] is not None},
+            "rings": {node: t[3] for node, t in topology_of.items() if t[3] is not None},
+            "values": {node: sum(w) / len(w) for node, w in latest.items()},
+            "vectors": latest,
+            "average": average[-1][1] if average else None,
+            "scale": scale,
         },
     }
 
@@ -193,16 +205,66 @@ def svg_chart(lines, dashed=None, markers=(), log=False, width=900, height=340, 
     return "\n".join(parts)
 
 
-def svg_topology(order, edges, colors, degree, size=420, pad=40):
-    """Draw the nodes on a circle in join order, with a line per link.
+def value_color(node, look):
+    """Fill for a node: blue below the current average, white at it, red above it."""
+    value = look["values"].get(node)
+    if value is None or not look["scale"]:
+        return "#ddd"
+    t = max(-1.0, min(1.0, (value - look["average"]) / look["scale"]))
+    end = (178, 24, 43) if t > 0 else (33, 102, 172)
+    r, g, b = (round(255 + (c - 255) * abs(t)) for c in end)
+    return f"rgb({r},{g},{b})"
 
-    Above MATRIX_ABOVE nodes the circle gets too crowded, so draw the adjacency matrix instead.
-    """
+
+def disagreement(a, b, look):
+    """0 when the two nodes hold the same weights, 1 at the full color difference of this epoch."""
+    va, vb = look["vectors"].get(a), look["vectors"].get(b)
+    if va is None or vb is None or not look["scale"]:
+        return 0.0
+    return min(1.0, max(abs(x - y) for x, y in zip(va, vb)) / look["scale"])
+
+
+def svg_link(x1, y1, x2, y2, strength, width=1.0):
+    """A link that is dark and thick while its ends disagree, and fades as they agree."""
+    return (f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="#444" '
+            f'stroke-opacity="{0.12 + 0.88 * strength:.2f}" '
+            f'stroke-width="{width * (1 + 3 * strength):.1f}" stroke-linecap="round"/>')
+
+
+def svg_node(node, label, x, y, r, look, tip):
+    """A node filled by its value. Hovering shows the pod name and details."""
+    return (f'<g><title>{html.escape(node)}: {tip}</title>'
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="{r:.1f}" fill="{value_color(node, look)}" '
+            f'stroke="#666" stroke-width="1.5"/>'
+            f'<text x="{x:.1f}" y="{y + r * 0.32:.1f}" font-size="{r * 0.85:.1f}" fill="#222" '
+            f'text-anchor="middle">{html.escape(str(label))}</text></g>')
+
+
+def tip(node, topology, degree):
+    value = topology["values"].get(node)
+    parts = [f"{degree[node]} links"]
+    if node in topology["ids"]:
+        parts = [f'id {topology["ids"][node]}', f'ring {topology["rings"][node]}'] + parts
+    if value is not None:
+        parts.append(f"value {value:.4f}")
+    return ", ".join(parts)
+
+
+def svg_topology(topology, colors, degree, size=420):
+    """Pick the clearest view for the number of nodes and the data the logs have."""
+    order = topology["order"]
     if not order:
         return "<p>No nodes have joined yet.</p>"
-    if len(order) > MATRIX_ABOVE:
-        return svg_matrix(order, edges, colors, size)
+    if topology["rings"] and len(order) <= RINGS_MAX:
+        return svg_rings(topology, colors, degree, size)
+    if len(order) <= CIRCLE_MAX:
+        return svg_circle(topology, colors, degree, size)
+    return svg_matrix(order, topology["edges"], colors, size)
 
+
+def svg_circle(topology, colors, degree, size, pad=40):
+    """All nodes on one circle in join order, with a line per link. Used for logs without rings."""
+    order = topology["order"]
     center = size / 2
     radius = 0 if len(order) == 1 else center - pad
     pos = {}
@@ -211,24 +273,91 @@ def svg_topology(order, edges, colors, degree, size=420, pad=40):
         pos[node] = (angle, center + radius * math.cos(angle), center + radius * math.sin(angle))
 
     parts = [f'<svg viewBox="0 0 {size} {size}" xmlns="http://www.w3.org/2000/svg">']
-    for edge in edges:
+    for edge in topology["edges"]:
         a, b = tuple(edge)
         if a in pos and b in pos:
             (_, x1, y1), (_, x2, y2) = pos[a], pos[b]
-            parts.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
-                         f'stroke="#999" stroke-width="1.5"/>')
+            parts.append(svg_link(x1, y1, x2, y2, disagreement(a, b, topology)))
     for node in order:
         angle, x, y = pos[node]
-        label = html.escape(node.rsplit("-", 1)[-1])  # sensornode-3 -> 3
         # the degree goes just outside the circle, next to the node
         dx, dy = x + 24 * math.cos(angle), y + 24 * math.sin(angle)
-        parts.append(f'<g><title>{html.escape(node)}: {degree[node]} links</title>'
-                     f'<circle cx="{x:.1f}" cy="{y:.1f}" r="13" fill="{colors.get(node, "#999")}" '
-                     f'stroke="#fff" stroke-width="2"/>'
-                     f'<text x="{x:.1f}" y="{y + 4:.1f}" font-size="11" fill="#fff" '
-                     f'text-anchor="middle">{label}</text>'
-                     f'<text x="{dx:.1f}" y="{dy + 4:.1f}" font-size="10" fill="#888" '
-                     f'text-anchor="middle">{degree[node]}</text></g>')
+        label = node.rsplit("-", 1)[-1]  # no ids in these logs: sensornode-3 -> 3
+        parts.append(svg_node(node, label, x, y, 13, topology, tip(node, topology, degree)))
+        parts.append(f'<text x="{dx:.1f}" y="{dy + 4:.1f}" font-size="10" fill="#888" '
+                     f'text-anchor="middle">{degree[node]}</text>')
+    parts.append("</svg>")
+    return "\n".join(parts)
+
+
+def svg_rings(topology, colors, degree, size):
+    """Each ring as its own small circle, laid out in a grid in ring order.
+
+    The grid snakes (left to right, then right to left), so neighbouring rings sit next to each
+    other. Every node of a ring links to every node of the next ring, so those links are drawn
+    as one band per pair of rings, shaded by the largest disagreement among them.
+    """
+    members = {}
+    for node in topology["order"]:
+        if node in topology["rings"]:
+            members.setdefault(topology["rings"][node], []).append(node)
+    for nodes in members.values():
+        nodes.sort(key=topology["ids"].get)  # around the ring in id order
+    rings = sorted(members)
+
+    cols = math.ceil(math.sqrt(len(rings)))
+    rows = math.ceil(len(rings) / cols)
+    cell = size / cols
+    ring_radius = cell * 0.3
+    center = {}
+    for i, ring in enumerate(rings):
+        row, col = divmod(i, cols)
+        if row % 2:
+            col = cols - 1 - col
+        center[ring] = ((col + 0.5) * cell, (row + 0.5) * cell)
+
+    pos = {}
+    for ring, nodes in members.items():
+        cx, cy = center[ring]
+        radius = 0 if len(nodes) == 1 else ring_radius
+        for i, node in enumerate(nodes):
+            angle = 2 * math.pi * i / len(nodes) - math.pi / 2
+            pos[node] = (cx + radius * math.cos(angle), cy + radius * math.sin(angle))
+    node_r = min(13.0, 0.7 * math.pi * ring_radius / max(len(n) for n in members.values()))
+
+    inside, between = [], {}
+    for edge in topology["edges"]:
+        a, b = sorted(edge, key=lambda n: topology["rings"].get(n, -1))
+        if a not in pos or b not in pos:
+            continue
+        ra, rb = topology["rings"][a], topology["rings"][b]
+        if ra == rb:
+            inside.append((a, b))
+        else:
+            between.setdefault((ra, rb), []).append(disagreement(a, b, topology))
+
+    disk = ring_radius + node_r + 6
+    parts = [f'<svg viewBox="0 0 {size} {rows * cell:.0f}" xmlns="http://www.w3.org/2000/svg">']
+    # bands from center to center, the disks drawn on top leave the part between the rings
+    for (ra, rb), strengths in between.items():
+        (x1, y1), (x2, y2) = center[ra], center[rb]
+        parts.append(svg_link(x1, y1, x2, y2, max(strengths), width=cell * 0.05))
+    for ring in rings:
+        cx, cy = center[ring]
+        parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{disk:.1f}" fill="#f4f4f4" '
+                     f'stroke="#ddd"/>')
+        parts.append(f'<text x="{cx:.1f}" y="{cy + 4:.1f}" font-size="11" fill="#aaa" '
+                     f'text-anchor="middle">ring {ring}</text>')
+    for (ra, rb), strengths in between.items():
+        (x1, y1), (x2, y2) = center[ra], center[rb]
+        parts.append(f'<text x="{(x1 + x2) / 2:.1f}" y="{(y1 + y2) / 2 - cell * 0.05:.1f}" '
+                     f'font-size="10" fill="#666" text-anchor="middle">{len(strengths)} links</text>')
+    for a, b in inside:
+        (x1, y1), (x2, y2) = pos[a], pos[b]
+        parts.append(svg_link(x1, y1, x2, y2, disagreement(a, b, topology)))
+    for node, (x, y) in pos.items():
+        parts.append(svg_node(node, topology["ids"][node], x, y, node_r, topology,
+                              tip(node, topology, degree)))
     parts.append("</svg>")
     return "\n".join(parts)
 
@@ -285,8 +414,10 @@ def render(stats, refresh=None):
     total_svg = svg_chart([("#333", stats["total"])], markers=markers)
 
     degree = {node: sum(node in edge for edge in topology["edges"]) for node in topology["order"]}
-    topology_svg = svg_topology(topology["order"], topology["edges"], colors, degree)
+    topology_svg = svg_topology(topology, colors, degree)
     topology_text = f'{len(topology["edges"])} links'
+    if topology["rings"]:
+        topology_text += f' &middot; {len(set(topology["rings"].values()))} rings'
     if topology["epoch"] is not None:
         topology_text += f' &middot; epoch {topology["epoch"]}'
     if degree:
@@ -328,6 +459,10 @@ Dotted lines: topology changes (epochs).</div>
 <div class="narrow">
 <h2>Topology</h2>
 <div>{topology_text}</div>
+<div class="note">Fill: a node's value, <span style="color:#2166ac">&#9632;</span> below the
+current average, &#9633; at it, <span style="color:#b2182b">&#9632;</span> above it.
+Full color is the largest difference since the last topology change.
+Links fade as their two ends agree. Numbers are node ids (join order); hover a node for its pod.</div>
 {topology_svg}
 </div>
 </div>

@@ -258,7 +258,8 @@ private:
             json m = json::parse(msg->get_payload());
             const std::string type = m.at("type").get<std::string>();
             if (type == "topology")
-                apply_topology(m.at("epoch").get<int>(), m.at("peers").get<std::set<std::string>>());
+                apply_topology(m.at("epoch").get<int>(), m.at("id").get<int>(), m.at("ring").get<int>(),
+                               m.at("peers").get<std::set<std::string>>());
             else
                 slog::warn("unknown message type", {{"type", type}});
         } catch (const std::exception& e) {
@@ -268,7 +269,8 @@ private:
 
     // New epoch: close the outbound links that are not listed anymore and dial the new ones.
     // Inbound links are closed by the other end when it gets the same update.
-    void apply_topology(int epoch, std::set<std::string> peers) {
+    // id and ring are only logged, for the topology view in utils/convergence.py.
+    void apply_topology(int epoch, int id, int ring, std::set<std::string> peers) {
         if (epoch <= m_epoch) return; // old update
 
         m_epoch = epoch;
@@ -294,7 +296,8 @@ private:
         for (const std::string& uri : m_peers_uri)
             if (!is_dialed(uri)) connect_peer(uri);
 
-        slog::info("topology applied", {{"epoch", m_epoch}, {"peers", m_peers_uri}});
+        slog::info("topology applied",
+                   {{"epoch", m_epoch}, {"id", id}, {"ring", ring}, {"peers", m_peers_uri}});
     }
 
     void install_signal_handlers() {

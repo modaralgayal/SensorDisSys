@@ -70,6 +70,7 @@ void ConnectionServer::handle_join(Connection hdl,
         "node joined",
         {{"id", n_nodes - 1}, {"uri", new_connection_uri}, {"nodes", n_nodes}});
 
+    std::vector<int> rings(n_nodes, 0); // node u's ring, all 0 for the clique
     if (n_nodes <= 5) {
         // use clique topology when n_nodes <= 5 (arbitrary)
         topology = build_topology(n_nodes, [](int u, int v) { return u != v; });
@@ -109,6 +110,8 @@ void ConnectionServer::handle_join(Connection hdl,
         };
 
         topology = build_topology(n_nodes, edge);
+        for (int u = 0; u < n_nodes; u++)
+            rings[u] = ring(u);
     }
 
     // update all nodes about it:
@@ -125,8 +128,11 @@ void ConnectionServer::handle_join(Connection hdl,
 
     epoch++;
     for (int u = 0; u < n_nodes; u++) {
-        json update = {
-            {"type", "topology"}, {"epoch", epoch}, {"peers", peers_of(u)}};
+        json update = {{"type", "topology"},
+                       {"epoch", epoch},
+                       {"id", u},
+                       {"ring", rings[u]},
+                       {"peers", peers_of(u)}};
         websocketpp::lib::error_code ec;
         server.send(connections[u], update.dump(),
                     websocketpp::frame::opcode::text, ec);
