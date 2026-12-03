@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <random>
 #include <set>
@@ -54,6 +55,13 @@ private:
                             // the vector.
 
     json j;
+
+    // Connection server, only used when CONNSERVER_URI is set.
+    std::string m_connserver_uri;
+    std::string m_advertise_uri;  // the uri our peers dial, sent in the join message
+    Connection m_connserver;
+    bool m_joined = false;
+    int m_epoch = 0;              // topology version, stays 0 without a connection server
 
     size_t peer_count() const { return m_inbound_open.size() + m_outbound_open.size(); }
 
@@ -135,7 +143,12 @@ private:
 
     void on_outbound_open(Connection peer) {
         auto it = m_outbound.find(peer);
-        if (it == m_outbound.end()) return;
+        if (it == m_outbound.end()) {
+            // still dialing when a topology update dropped this peer
+            websocketpp::lib::error_code ec;
+            m_client.close(peer, websocketpp::close::status::normal, "not wanted", ec);
+            return;
+        }
 
         m_retry_attempts.erase(it->second); // link is healthy again, reset backoff
         m_outbound_open.insert(peer);
@@ -173,6 +186,8 @@ private:
         slog::warn("reconnecting", {{"uri", uri}, {"attempt", attempt}, {"delay_ms", delay_ms}});
         m_client.set_timer(delay_ms, [this, uri](websocketpp::lib::error_code const& ec) {
             if (ec) return;
+            // the peer may have been removed or redialled by a topology update in the meantime
+            if (!m_peers_uri.count(uri) || is_dialed(uri)) return;
             connect_peer(uri);
         });
     }
@@ -183,6 +198,12 @@ private:
     void handle_message(const MsgPtr& msg, const char* direction) {
         try {
             json parsed = json::parse(msg->get_payload());
+            const int epoch = parsed.value("epoch", 0);
+            if (epoch < m_epoch) {
+                slog::debug("stale weights dropped", {{"direction", direction},
+                                                      {"epoch", epoch}, {"current", m_epoch}});
+                return;
+            }
             std::vector<double> payload = parsed.at("m_weights").get<std::vector<double>>();
 
             m_weights = calc_lambda_running_sum(payload, m_weights, step_size);
@@ -190,6 +211,90 @@ private:
         } catch (const std::exception& e) {
             slog::error("invalid message", {{"direction", direction}, {"error", e.what()}});
         }
+    }
+
+    // ---- connection server ----
+
+    bool is_connserver(const Connection& hdl) const {
+        ConnectionCompare less;
+        return !less(hdl, m_connserver) && !less(m_connserver, hdl);
+    }
+
+    bool is_dialed(const std::string& uri) const {
+        return std::any_of(m_outbound.begin(), m_outbound.end(),
+                           [&](const auto& entry) { return entry.second == uri; });
+    }
+
+    void connect_connserver() {
+        websocketpp::lib::error_code ec;
+        Client::connection_ptr con = m_client.get_connection(m_connserver_uri, ec);
+        if (ec) {
+            slog::error("invalid connserver uri", {{"uri", m_connserver_uri}, {"error", ec.message()}});
+            return;
+        }
+        m_connserver = Connection(con);
+        slog::info("dialing connserver", {{"uri", m_connserver_uri}});
+        m_client.connect(con);
+    }
+
+    void on_connserver_open() {
+        json join = {{"type", "join"}, {"uri", m_advertise_uri}};
+        send_text(m_connserver, join.dump(), true);
+        m_joined = true;
+        slog::info("join sent", {{"uri", m_advertise_uri}});
+    }
+
+    // the server might not be up yet, so retry until we have joined
+    void on_connserver_fail() {
+        if (m_joined) return;
+        slog::warn("connserver unreachable, retrying", {{"uri", m_connserver_uri}});
+        m_client.set_timer(kRetryBaseMs, [this](websocketpp::lib::error_code const& ec) {
+            if (!ec) connect_connserver();
+        });
+    }
+
+    void handle_connserver_message(const Client::message_ptr& msg) {
+        try {
+            json m = json::parse(msg->get_payload());
+            const std::string type = m.at("type").get<std::string>();
+            if (type == "topology")
+                apply_topology(m.at("epoch").get<int>(), m.at("peers").get<std::set<std::string>>());
+            else
+                slog::warn("unknown message type", {{"type", type}});
+        } catch (const std::exception& e) {
+            slog::error("invalid connserver message", {{"error", e.what()}});
+        }
+    }
+
+    // New epoch: close the outbound links that are not listed anymore and dial the new ones.
+    // Inbound links are closed by the other end when it gets the same update.
+    void apply_topology(int epoch, std::set<std::string> peers) {
+        if (epoch <= m_epoch) return; // old update
+
+        m_epoch = epoch;
+        j["epoch"] = m_epoch;
+
+        for (auto it = m_outbound.begin(); it != m_outbound.end();) {
+            if (peers.count(it->second)) {
+                ++it;
+                continue;
+            }
+            Connection peer = it->first;
+            std::string uri = it->second;
+            it = m_outbound.erase(it); // erased before closing, so on_outbound_lost won't reconnect
+            m_outbound_open.erase(peer);
+            m_retry_attempts.erase(uri);
+
+            websocketpp::lib::error_code ec;
+            m_client.close(peer, websocketpp::close::status::normal, "topology changed", ec);
+            slog::info("peer dropped", {{"uri", uri}, {"epoch", m_epoch}});
+        }
+
+        m_peers_uri = std::move(peers);
+        for (const std::string& uri : m_peers_uri)
+            if (!is_dialed(uri)) connect_peer(uri);
+
+        slog::info("topology applied", {{"epoch", m_epoch}, {"peers", m_peers_uri}});
     }
 
     void install_signal_handlers() {
@@ -204,6 +309,8 @@ public:
     explicit SwarmNode(std::set<std::string> peers = {})
         : m_signals(m_io_loop, SIGINT, SIGTERM), m_peers_uri(std::move(peers)) {
         generate_weights(3); // generate a vector of three weights for now
+        j["type"] = "weights";
+        j["epoch"] = m_epoch;
 
         // Silence websocketpp's own access and error output (it writes plain text to stdout).
         // Connection problems are logged by our handlers below instead.
@@ -223,11 +330,22 @@ public:
             handle_message(msg, "inbound");
         });
 
-        m_client.set_open_handler([this](Connection peer) { on_outbound_open(peer); });
-        m_client.set_close_handler([this](Connection peer) { on_outbound_lost(peer, "closed"); });
-        m_client.set_fail_handler([this](Connection peer) { on_outbound_fail(peer); });
-        m_client.set_message_handler([this](Connection, Client::message_ptr msg) {
-            handle_message(msg, "outbound");
+        // m_client also carries the link to the connection server, so check that first
+        m_client.set_open_handler([this](Connection hdl) {
+            if (is_connserver(hdl)) on_connserver_open();
+            else on_outbound_open(hdl);
+        });
+        m_client.set_close_handler([this](Connection hdl) {
+            if (is_connserver(hdl)) slog::warn("connserver link closed (not handled)");
+            else on_outbound_lost(hdl, "closed");
+        });
+        m_client.set_fail_handler([this](Connection hdl) {
+            if (is_connserver(hdl)) on_connserver_fail();
+            else on_outbound_fail(hdl);
+        });
+        m_client.set_message_handler([this](Connection hdl, Client::message_ptr msg) {
+            if (is_connserver(hdl)) handle_connserver_message(msg);
+            else handle_message(msg, "outbound");
         });
     }
 
@@ -237,6 +355,14 @@ public:
         m_server.listen(port);
         m_server.start_accept();
         slog::info("listening", {{"port", port}});
+
+        // with a connection server, the peers come from there instead of argv
+        if (const char* connserver = std::getenv("CONNSERVER_URI")) {
+            m_connserver_uri = connserver;
+            const char* advertise = std::getenv("ADVERTISE_URI");
+            m_advertise_uri = advertise ? advertise : "ws://localhost:" + std::to_string(port);
+            connect_connserver();
+        }
 
         for (const std::string& peer_uri : m_peers_uri)
             connect_peer(peer_uri);

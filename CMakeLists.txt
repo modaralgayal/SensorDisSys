@@ -38,24 +38,34 @@ FetchContent_MakeAvailable(nlohmann)
 
 add_executable(${PROJECT_NAME} src/main.cpp src/vec_utils.cpp src/vec_utils.h src/json_log.h)
 
-target_compile_definitions(${PROJECT_NAME} PRIVATE
-    ASIO_STANDALONE
-    _WEBSOCKETPP_CPP11_STL_
+add_executable(ConnectionServer
+    connection_server/main.cpp
+    connection_server/connection_server.cpp
+    connection_server/connection_server.h
 )
 
-target_include_directories(${PROJECT_NAME} PRIVATE
-    ${asio_SOURCE_DIR}/asio/include
-    ${websocketpp_SOURCE_DIR}
-)
+# Both binaries share the same dependencies and warnings.
+foreach(target ${PROJECT_NAME} ConnectionServer)
+    target_compile_definitions(${target} PRIVATE
+        ASIO_STANDALONE
+        _WEBSOCKETPP_CPP11_STL_
+    )
 
-target_link_libraries(${PROJECT_NAME} PRIVATE
-    pthread
-    nlohmann_json::nlohmann_json
-)
+    target_include_directories(${target} PRIVATE
+        ${asio_SOURCE_DIR}/asio/include
+        ${websocketpp_SOURCE_DIR}
+        ${CMAKE_SOURCE_DIR}/src
+    )
 
-target_compile_options(${PROJECT_NAME} PRIVATE
-    -Wall -Wextra -Wpedantic -Wshadow -Wconversion
-)
+    target_link_libraries(${target} PRIVATE
+        pthread
+        nlohmann_json::nlohmann_json
+    )
+
+    target_compile_options(${target} PRIVATE
+        -Wall -Wextra -Wpedantic -Wshadow -Wconversion
+    )
+endforeach()
 
 # ---- optional tool: stern (live log viewer for the cluster) ----
 # Not needed to build the project. Download it with:

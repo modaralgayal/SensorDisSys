@@ -1,55 +1,40 @@
 # SensorDisSys
 
-Clone this repository, then choose how to run it.
-
-## Run locally with Docker Compose
-
-Starts two nodes (`server` on port 5000, `client` on port 5001 dialling the server):
-
-```
-docker compose up --build
-```
+Clone this repository, then run it on a Kubernetes cluster as described below.
+For more detail, see [docs/DEPLOY.md](docs/DEPLOY.md). The messages the nodes exchange are described in [docs/MESSAGING.md](docs/MESSAGING.md).
 
 ## Run on a Kubernetes cluster (k3d)
 
-Create the cluster:
-```
-k3d cluster create sensornet
+Install `docker`, [`k3d`](https://k3d.io) and `kubectl` first. `utils/up.sh` creates the local k3d cluster `sensornet` the first time it runs,
+and keeps it between runs.
 
-kubectl get nodes
-```
+The swarm is the connection server (`k8s/connserver.yaml`) and the nodes (`k8s/statefulset.yaml`), both from the same image.
+Every node joins the connection server when it starts, and the server sends all nodes their new peers.
 
-Build the image and import it into the cluster:
+Build the image, load it into the cluster and start a swarm of `<rings> * <nodes per ring>` nodes:
 ```
-docker build -t sensordissys-server:latest -f Dockerfile.server .
-
-k3d image import sensordissys-server:latest -c sensornet
+utils/up.sh preset <rings> <nodes per ring> [--viz]
 ```
 
-Create the topology ConfigMap. The StatefulSet reads its peer list from it, so this must exist before the pods start. `utils/redeploy.sh` does this step for you (see below).
+Or start only the connection server and add the nodes one by one:
 ```
-python3 utils/generate_topology.py 1 3 > /tmp/topology.txt
+utils/up.sh dynamic [--viz]
+utils/add-node.sh [count]
+```
+In dynamic mode the ring size comes from `NODES_PER_RING` (default 4). Up to 5 nodes form a clique, after that they form rings.
 
-kubectl create configmap swarm-topology --from-file=topology.txt=/tmp/topology.txt \
-  --dry-run=client -o yaml | kubectl apply -f -
-```
-The arguments are `<rings> <nodes per ring>`. The example gives 3 nodes.
+`--viz` follows the node logs into the live plot `convergence.html` (see below). Ctrl-C stops the plot, the swarm keeps running.
 
-Deploy:
+Stop the swarm, or also delete the k3d cluster when you are done with it:
 ```
-kubectl apply -f statefulset.yaml
-
-kubectl get pods -l app=sensornode -w
-```
-
-Or do the whole build, import, topology, deploy and log-tail cycle in one step:
-```
-utils/redeploy.sh <rings> <nodes per ring> [--no-logs]
+utils/down.sh
+utils/down.sh --cluster
 ```
 
 View logs in real time (one JSON object per line; each line includes the pod name in `--prefix`):
 ```
 kubectl logs -l app=sensornode --prefix -f --max-log-requests=10
+kubectl logs deployment/connserver -f
 ```
 
 Filter to warnings and errors (requires `jq`):
@@ -61,15 +46,11 @@ Change the log level without rebuilding (`debug`, `info`, `warn`, `error`):
 ```
 kubectl set env statefulset/sensornode LOG_LEVEL=debug
 ```
-
-Scale (optional; the topology ConfigMap must include the new nodes):
-```
-kubectl scale statefulset sensornode --replicas=5
-```
+This restarts the nodes, and restarted nodes are not handled yet (they join again as new nodes). Run `utils/up.sh` again afterwards.
 
 Update after making code changes:
 ```
-utils/redeploy.sh <rings> <nodes per ring>
+utils/up.sh preset <rings> <nodes per ring>
 ```
 
 ## Logging
@@ -98,10 +79,10 @@ stern -l app=sensornode -o raw | python3 utils/convergence.py --live convergence
 Every log line is one compact JSON object on stderr:
 
 ```
-{"ts":"2025-05-01T12:04:31.220Z","level":"info","node":"sensornode-2","msg":"peer connected","direction":"outbound","uri":"ws://sensornode-0.sensornode:5000","peers":2}
+{"ts":"2025-05-01T12:04:31.220Z","level":"info","node":"sensornode-2","msg":"peer connected","direction":"outbound","uri":"ws://<pod-ip>:5000","peers":2}
 ```
 
-- `node`: `NODE_ID` (the pod name in Kubernetes, `server`/`client` in Compose).
+- `node`: `NODE_ID` (the pod name, or `connserver` for the connection server).
 - `direction`: `inbound` (a peer dialled this node) or `outbound` (this node dialled a peer).
 - `level`: controlled by `LOG_LEVEL`, default `info`.
 - Outbound links that drop are retried with exponential backoff (1 s up to 30 s). Each retry is logged as `reconnecting`.

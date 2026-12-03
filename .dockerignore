@@ -5,3 +5,4 @@ k3d/
 docs/
 utils/
 *.md
+k8s/

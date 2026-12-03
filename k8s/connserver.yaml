@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: connserver
+spec:
+  selector:
+    app: connserver
+  ports:
+    - port: 5000
+
+---
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: connserver
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: connserver
+
+  template:
+    metadata:
+      labels:
+        app: connserver
+
+    spec:
+      terminationGracePeriodSeconds: 10
+      securityContext:
+        runAsNonRoot: true
+      containers:
+        - name: connserver
+          # Same image as the nodes, only the binary is different.
+          # utils/up.sh replaces the image and __NODES_PER_RING__.
+          image: sensordissys-server:latest
+          imagePullPolicy: IfNotPresent
+          command: ["ConnectionServer"]
+          args: ["5000", "__NODES_PER_RING__"]
+          env:
+            - name: NODE_ID
+              value: connserver
+            - name: LOG_LEVEL
+              value: info
+          ports:
+            - containerPort: 5000
+          readinessProbe:
+            tcpSocket:
+              port: 5000
+            initialDelaySeconds: 1
+            periodSeconds: 2
+          securityContext:
+            allowPrivilegeEscalation: false

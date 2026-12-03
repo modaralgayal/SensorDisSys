@@ -1,9 +1,0 @@
-ConnectionServer:
-private:
-	nodes : n, <i, ip-osote>
-	topology : n*n, {0, 1}
-public:
-	request to join -> update topology -> send updates to all nodes
-
-SwarmNode:
-Receive update -> apply updates according to global cycle

@@ -8,3 +8,7 @@ k3d
 # clangd cache and any other cache I guess
 .cache
 kubectl
+
+convergence.html
+.vscode/c_cpp_properties.json
+utils/__pycache__/convergence.cpython-313.pyc
